@@ -136,3 +136,29 @@ def test_partition_without_auction_column_still_written(tmp_path):
     frame = pl.read_parquet(_part_path(tmp_path))
     assert frame.height == 1
     assert frame["close"].to_list() == [12.40]
+
+
+def test_history_read_cols_keep_auction_process_fields():
+    """历史窗口扫描列必须覆盖 13 个 auction_*, 否则前端历史日期恒为空。
+
+    2026-11-16/23 实测: 磁盘分区 28 列、过程特征有值, 但
+    ``_enriched_history_cache`` 只读了 3 个 ``auction_result_*``,
+    ``get_daily`` 命中缓存后 tick/pressure 全为 null。
+    """
+    from app.tickflow.repository import _enriched_history_read_cols
+
+    schema = {
+        "symbol", "date", "close", "volume",
+        "auction_result_price", "auction_result_volume", "auction_result_amount",
+        "auction_tick_count", "auction_tick_seconds",
+        "auction_trade_price_change", "auction_trade_price_range",
+        "auction_trade_volume_delta", "auction_trade_volume_per_second",
+        "auction_trade_unmatched_ratio", "auction_trade_pressure_score",
+        "auction_trade_depth_imbalance", "auction_trade_spread_pct",
+    }
+    cols = _enriched_history_read_cols(schema)
+    assert len([c for c in cols if c.startswith("auction_")]) == 13
+    assert "auction_trade_pressure_score" in cols
+    # 未落盘的列不得进入扫描清单 (否则 select 抛列不存在)
+    assert "auction_trade_depth_imbalance" in cols
+    assert "auction_trade_depth_imbalance" not in _enriched_history_read_cols({"symbol", "date"})

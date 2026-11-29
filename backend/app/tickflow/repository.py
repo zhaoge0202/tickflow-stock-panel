@@ -123,6 +123,22 @@ def _last_available_rows(df: pl.DataFrame, cutoff: date) -> pl.DataFrame:
     )
 
 
+
+def _enriched_history_read_cols(schema_names: set[str]) -> list[str]:
+    """历史窗口扫描要读的列: ENRICHED_STORAGE_COLS 与实际 schema 的交集。
+
+    旧实现按 df_latest 的列名硬编码 15 列, 只带 3 个 ``auction_result_*``,
+    于是 ``_enriched_history_cache`` 丢掉 10 个 ``auction_trade_*`` 过程特征 ——
+    前端历史日期一律显示空 (2026-11-16/11-23 实测), 与磁盘数据不一致。
+    用存储列清单做交集后, 新增存储列会自动跟随, 不会再静默丢列。
+    """
+    from app.indicators.pipeline import ENRICHED_STORAGE_COLS
+
+    available = {str(name) for name in schema_names}
+    return [c for c in ENRICHED_STORAGE_COLS if c in available]
+
+
+
 class DataStore:
     """唯一的存储入口 — 进程启动时创建。"""
 
@@ -719,11 +735,6 @@ class KlineRepository:
                 from datetime import timedelta
                 from app.indicators.pipeline import compute_indicators, compute_signals, compute_limit_signals
                 start_full = latest - timedelta(days=150)
-                read_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
-                                         "volume", "amount", "auction_result_price",
-                                         "auction_result_volume", "auction_result_amount",
-                                         "quote_ts", "raw_close", "raw_high", "raw_low"]
-                             if c in df_latest.columns]
                 # 只扫描 150 天窗口内的日期分区。历史 enriched 分区逐年累积
                 # (当前已 2881 个, 自 2015 年起), 用 **/*.parquet 全量 glob 会
                 # 逐批枚举全部历史文件且无 hive 分区裁剪, 冷启动预热因此卡死。
@@ -738,6 +749,8 @@ class KlineRepository:
                 lf = scan_enriched_parquet(window_files).filter(
                     pl.col("date") >= start_full
                 )
+                schema_names = set(lf.collect_schema().names())
+                read_cols = _enriched_history_read_cols(schema_names)
 
                 step = time.perf_counter()
                 logger.info("enriched refresh step start: collect history from %s", start_full)
