@@ -17,7 +17,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from pathlib import Path
@@ -3161,7 +3161,15 @@ class KlineRepository:
             ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
             out = base / f"date={ds}" / "part.parquet"
             out.parent.mkdir(parents=True, exist_ok=True)
-            self._optimistic_upsert_partition(out, date_df, publication)
+            # enriched 表: 全量重算帧不带 auction_* 事实列, 整行覆盖会把已回补
+            # /已附着的竞价真值抹成 null。这些列只在盘后管道与回补脚本里写入。
+            preserve: list[str] = []
+            if table.endswith("_enriched"):
+                from app.indicators.pipeline import ENRICHED_STORAGE_COLS
+                preserve = [c for c in ENRICHED_STORAGE_COLS if c.startswith("auction_")]
+            self._optimistic_upsert_partition(
+                out, date_df, publication, preserve_cols=preserve
+            )
 
     @staticmethod
     def _partition_fingerprint(path: Path) -> tuple[int, int] | None:
@@ -3178,6 +3186,7 @@ class KlineRepository:
         incoming: pl.DataFrame,
         publication: EnrichedPublication | None,
         *,
+        preserve_cols: Sequence[str] = (),
         retries: int = 3,
     ) -> None:
         """单分区 merge-upsert: polars 读/合并/排序在 _write_lock 外, 锁内只做
@@ -3187,7 +3196,32 @@ class KlineRepository:
         _write_lock 内悬死, 全局写锁被永久持有, 所有写路径排队冻结。乐观模式
         把读/算移出锁外; 锁内用指纹确认基底未被其他写入者改动, 失配则重试,
         重试耗尽退回锁内直读直写 (正确性优先, 牺牲隔离性)。
+
+        preserve_cols: merge 语义是 incoming 整行覆盖, 而实时帧算不出盘后附着的
+        事实列 (如 auction_*)。对这些列改按 symbol/date 做 coalesce(incoming,
+        existing), 否则一次实时写就把已附着的竞价真值抹成 null (2026-11-03/04
+        实测整列清空)。
         """
+        keep_cols = list(dict.fromkeys(preserve_cols))
+
+        def _restore(merged: pl.DataFrame, existing: pl.DataFrame) -> pl.DataFrame:
+            if existing.is_empty() or not keys_ok(existing):
+                return merged
+            cols = [c for c in keep_cols if c in merged.columns and c in existing.columns]
+            if not cols:
+                return merged
+            prev = existing.select(["symbol", "date", *cols]).unique(
+                subset=["symbol", "date"], keep="last"
+            ).rename({c: f"__prev_{c}" for c in cols})
+            merged = merged.join(prev, on=["symbol", "date"], how="left")
+            merged = merged.with_columns([
+                pl.coalesce([pl.col(c), pl.col(f"__prev_{c}")]).alias(c) for c in cols
+            ])
+            return merged.drop([f"__prev_{c}" for c in cols])
+
+        def keys_ok(frame: pl.DataFrame) -> bool:
+            return "symbol" in frame.columns and "date" in frame.columns
+
         def _merge(existing: pl.DataFrame) -> pl.DataFrame:
             if existing.is_empty():
                 # 分区尚不存在时也要去重入参: 否则坏入参 (同 symbol/date 多行)
@@ -3195,9 +3229,10 @@ class KlineRepository:
                 return incoming.unique(
                     subset=["symbol", "date"], keep="last"
                 ).sort(["symbol", "date"])
-            return pl.concat([existing, incoming], how="diagonal_relaxed").unique(
+            merged = pl.concat([existing, incoming], how="diagonal_relaxed").unique(
                 subset=["symbol", "date"], keep="last"
-            ).sort(["symbol", "date"])
+            )
+            return _restore(merged, existing).sort(["symbol", "date"])
 
         for _ in range(retries):
             existing = pl.read_parquet(out) if out.exists() else pl.DataFrame()
@@ -3295,7 +3330,12 @@ class KlineRepository:
             if asset_type in {"stock", "etf"}
             else None
         )
-        self._optimistic_upsert_partition(out, df_storage, publication)
+        self._optimistic_upsert_partition(
+            out,
+            df_storage,
+            publication,
+            preserve_cols=[c for c in ENRICHED_STORAGE_COLS if c.startswith("auction_")],
+        )
 
         if asset_type == "stock":
             self._enriched_cache = merged_cache
@@ -3372,6 +3412,26 @@ class KlineRepository:
         # 覆写语义: 读旧内容只为跳过无变化的写, 读在锁外 (误判最多造成一次
         # 冗余覆写, 不影响正确性); 锁内只做替换 + commit。
         existing = pl.read_parquet(out) if out.exists() else pl.DataFrame()
+        # 入参缺存储列时 (实时帧算不出的 auction_* 等), 按 symbol 从旧分区取回,
+        # 否则覆写会让整列 schema 级消失 —— 比写 null 更难恢复, 需重跑回补
+        # (2026-11-23 实测分区从 28 列缩到 15 列)。
+        if (
+            not existing.is_empty()
+            and "symbol" in existing.columns
+            and "symbol" in df_storage.columns
+        ):
+            carry = [
+                c for c in ENRICHED_STORAGE_COLS
+                if c not in df_storage.columns and c in existing.columns
+            ]
+            if carry:
+                prev = existing.select(["symbol", *carry]).unique(
+                    subset=["symbol"], keep="last"
+                )
+                df_storage = df_storage.join(prev, on="symbol", how="left")
+                df_storage = df_storage.select(
+                    [c for c in ENRICHED_STORAGE_COLS if c in df_storage.columns]
+                ).sort(["symbol"])
         with self._write_lock:
             self._write_partition_locked(out, df_storage, existing, publication)
 
