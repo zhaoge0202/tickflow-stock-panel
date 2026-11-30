@@ -20,6 +20,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+import numpy as np
 import polars as pl
 
 from app.market_time import INTRADAY_PREVIEW_READY_TIME, cn_now, cn_today
@@ -238,6 +239,63 @@ class StrategyMonitorService:
 # ================================================================
 
 _SIGNAL_PREFIXES = ("signal_", "csg_")
+
+
+# ── 实时矩阵尾部切片 (监控只消费最后一行) ─────────────────
+# 切片把每轮评估从整段历史重算降为尾部重算; 关闭时原样返回, 行为不变。
+_TAIL_LOGGED: set[str] = set()
+_TAIL_VERIFIED: set[str] = set()
+
+
+def _tail_matrix_for_monitor(sid: str, matrix, strategy, overrides: dict):
+    """按 settings.realtime_matrix_tail_rows 切片实时矩阵; 0 = 不切片。
+
+    realtime_matrix_tail_verify 开启时, 每个策略本进程首轮额外跑一遍全量矩阵,
+    比对最后一行的 entry/score 是否一致 (一次性成本, 用于上线校验)。
+    """
+    from app.config import settings
+
+    tail = int(getattr(settings, "realtime_matrix_tail_rows", 0) or 0)
+    if tail <= 0:
+        return matrix
+    try:
+        rows = len(matrix.timestamps)
+    except Exception as exc:  # noqa: BLE001 — 非预期结构按不切片处理
+        logger.warning("实时矩阵切片跳过: 矩阵类型 %s 无 timestamps (%s)", type(matrix).__name__, exc)
+        return matrix
+    if rows <= tail:
+        return matrix
+    from app.backtest.matrix import slice_market_data_matrix
+
+    sliced = slice_market_data_matrix(matrix, rows - tail, rows)
+    if sid not in _TAIL_LOGGED:
+        _TAIL_LOGGED.add(sid)
+        logger.info("实时矩阵切片生效 %s: %d→%d 行", sid, rows, tail)
+    if getattr(settings, "realtime_matrix_tail_verify", False) and sid not in _TAIL_VERIFIED:
+        _TAIL_VERIFIED.add(sid)
+        # StrategyDef 本身不带 compute_signals, 矩阵策略对象挂在 matrix_strategy 上。
+        signal_source = getattr(strategy, "matrix_strategy", None) or strategy
+        compute_signals = getattr(signal_source, "compute_signals", None)
+        if callable(compute_signals):
+            try:
+                params = dict((overrides or {}).get("params") or {})
+                full_sig = compute_signals(matrix, params)
+                tail_sig = compute_signals(sliced, params)
+                same_entry = bool((full_sig.entry[-1] == tail_sig.entry[-1]).all())
+                diff = np.abs(
+                    np.asarray(full_sig.score[-1], dtype=float)
+                    - np.asarray(tail_sig.score[-1], dtype=float)
+                )
+                max_diff = float(np.nanmax(diff)) if np.isfinite(diff).any() else float("nan")
+                drift = (not same_entry) or (not math.isnan(max_diff) and max_diff > 1e-9)
+                log = logger.warning if drift else logger.info
+                log(
+                    "切片等价校验 %s: 行 %d→%d, entry 一致=%s, score 最大差=%.6f",
+                    sid, rows, tail, same_entry, max_diff,
+                )
+            except Exception as exc:  # noqa: BLE001 — 校验失败不影响正式评估
+                logger.warning("切片等价校验失败 %s: %s", sid, exc)
+    return sliced
 
 
 # ── 自选分组作用域: group_id → 成员集合解析 (进程内缓存) ────
@@ -1456,6 +1514,7 @@ class MonitorRuleEngine:
             if matrix is None:
                 logger.debug("策略 %s 缺少本轮实时矩阵快照, 跳过", sid)
                 return []
+            matrix = _tail_matrix_for_monitor(sid, matrix, s, overrides)
             current_context = StrategyDataContext(
                 asset_type=at,
                 timeframe="1d",

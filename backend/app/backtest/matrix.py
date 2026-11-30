@@ -2672,6 +2672,9 @@ def slice_market_data_matrix(market: MarketDataMatrix, start: int, stop: int) ->
         cache_lease=market.cache_lease,
         vector_fields=market.vector_fields,
         cache_timing_ms=market.cache_timing_ms,
+        # 切片后最后一行仍是同一个未完成 bar: 当日成交进度必须跟着走, 否则量比类
+        # 特征会退化成"部分量当全天量"。
+        live_bar_progress=market.live_bar_progress,
     )
     _make_read_only(
         result.timestamps,

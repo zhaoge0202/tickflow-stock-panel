@@ -219,6 +219,11 @@ class Settings(BaseSettings):
     # 进程 os._exit(70) 且 Windows 上无 supervisor → 服务停到现在。真死锁是永久
     # 占锁, 5s 同样能抓住; 慢而正常的写入不该被当成僵死。
     watchdog_write_lock_timeout_s: float = 5.0
+    # 实时矩阵切片: 监控只消费最后一行, 切片到最近 N 行可把每轮评估从整段历史
+    # 重算降为尾部重算。0 = 关闭 (全量, 原行为); 建议 120。
+    realtime_matrix_tail_rows: int = 0
+    # 切片等价校验: 每个策略本进程首轮同时跑全量/切片, 比对最后一行 entry/score。
+    realtime_matrix_tail_verify: bool = False
 
     # 盘后分钟缺口回补 — 当日分钟 K 靠快照聚合累积, 断流留下 237~239 根的残根,
     # 缺口清单的 0.9 容差命中不到。开启后盘后按 min_ratio=1.0 体检, 只拉残根
