@@ -110,3 +110,15 @@ def test_tail_slice_verify_uses_matrix_strategy(monkeypatch):
     sliced = _tail_matrix_for_monitor("verify", matrix, _StubStrategyDef(stub), {"params": {"n": 1}})
     assert len(sliced.timestamps) == 2
     assert stub.row_counts == [4, 2]
+
+
+def test_tail_verify_runs_once_per_strategy(monkeypatch):
+    monkeypatch.setattr(settings, "realtime_matrix_tail_rows", 2)
+    monkeypatch.setattr(settings, "realtime_matrix_tail_verify", True)
+    matrix = _snapshot(days=4)
+    stub = _StubMatrixStrategy()
+    strategy_def = _StubStrategyDef(stub)
+    _tail_matrix_for_monitor("verify-once", matrix, strategy_def, {})
+    _tail_matrix_for_monitor("verify-once", matrix, strategy_def, {})
+    assert stub.row_counts == [4, 2]  # 第二轮不再重复跑全量校验
+    assert "verify-once" in monitor_module._TAIL_VERIFIED
