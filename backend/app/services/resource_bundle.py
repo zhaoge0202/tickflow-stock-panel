@@ -152,14 +152,8 @@ def collect_resources(
         entries[f"user_data/custom_factors/{factor_id}.json"] = json.dumps(
             definition, ensure_ascii=False, indent=2
         ).encode("utf-8")
-        if definition.get("kind") == "composite":
-            # 编译后的依赖是已展开的输入列, 仍须保留成员定义本身。
-            for member in definition.get("members", {}):
-                _add_factor_ref(str(member))
-        # composite 成员递归在 definition_dependencies 内已展开为列名;
-        # 只要是自定义因子就继续收集, 内置列在 _add_factor_ref 里被跳过。
         try:
-            deps = definitions.definition_dependencies("factor", definition)
+            deps = _factor_refs(definition)
         except ValueError as e:
             summary.warnings.append(f"因子 {factor_id} 定义编译失败, 依赖未展开: {e}")
             return
@@ -423,6 +417,43 @@ def _strategy_refs_from_code(code: str, *, include_signal_outputs: bool = True) 
     return factor_refs, signal_refs
 
 
+def _strategy_produced_columns(code: str) -> set[str]:
+    """AST 提取策略源码内通过 Polars alias / with_columns / select / rename 自产的临时列名。
+
+    仅用于豁免策略内部现算的评分列 (如 convergence), 避免批量导出预检误报缺失依赖;
+    显式外部因子/信号命名空间前缀 (uf_/cf_/ext_/csg_/csgi_/signal_) 不在此列。
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return set()
+    produced: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        attr = node.func.attr
+        if attr == "alias" and node.args:
+            first = node.args[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                produced.add(first.value)
+        elif attr in ("with_columns", "select"):
+            for kw in node.keywords:
+                if kw.arg:
+                    produced.add(kw.arg)
+        elif attr == "rename" and node.args:
+            try:
+                mapping = ast.literal_eval(node.args[0])
+            except (ValueError, SyntaxError):
+                mapping = None
+            if isinstance(mapping, dict):
+                produced.update(v for v in mapping.values() if isinstance(v, str))
+    return {
+        name
+        for name in produced
+        if name and not name.startswith(("uf_", "cf_", "ext_", "csg_", "csgi_", "signal_"))
+    }
+
+
 def _archive(items: dict[str, bytes], manifest: dict) -> bytes:
     with io.BytesIO() as buffer:
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -684,7 +715,15 @@ def _factor_refs(doc: dict) -> set[str]:
     if doc.get("kind") == "composite":
         members = doc.get("members", {})
         return set(members) if isinstance(members, dict) else set()
-    return set(store.to_spec(doc).dependencies)
+    if doc.get("lang", "dsl") == "dsl":
+        from app.factors.dsl import compile_formula
+
+        compiled = compile_formula(doc.get("formula", ""))
+        # 预检先遍历包内引用, 再注册成员并做完整校验。
+        if any(error.code != "E001" for error in compiled.errors):
+            raise ValueError(compiled.errors[0].message)
+        return {name for name, _ in compiled.input_windows}
+    return set(store.to_spec(doc).inputs)
 
 
 def _condition_refs(conditions: list) -> set[str]:
@@ -773,13 +812,19 @@ def _analyze(resources: dict[str, dict]) -> dict[str, registry.FactorSpec]:
 
         resolving_local: set[tuple[str, str]] = set()
 
-        def field(item: dict, ref: str, *, is_signal: bool = False) -> None:
+        def field(
+            item: dict,
+            ref: str,
+            *,
+            is_signal: bool = False,
+            self_produced: set[str] | None = None,
+        ) -> None:
             signal = _match_signal(ref, signal_keys) if is_signal or ref.startswith(("csg_", "csgi_", "signal_")) else None
             if signal is not None:
                 key = f"signal:{signal['id']}"
             elif ref in factors:
                 key = f"factor:{ref}"
-            elif ref in known:
+            elif ref in known or (not is_signal and self_produced and ref in self_produced):
                 return
             else:
                 item["issues"].append(f"缺少依赖: {ref}")
@@ -832,8 +877,11 @@ def _analyze(resources: dict[str, dict]) -> dict[str, registry.FactorSpec]:
                     metadata = values.get("META")
                     native_signals = values.get("EXECUTION_BACKEND", metadata.get("execution_backend") if isinstance(metadata, dict) else None) == "matrix_native"
                     factor_refs, signal_refs = _strategy_refs_from_code(code, include_signal_outputs=not native_signals)
+                    produced = _strategy_produced_columns(code)
+                    for helper in helpers:
+                        produced.update(_strategy_produced_columns(helper["payload"].decode("utf-8-sig")))
                     for ref in factor_refs:
-                        field(item, ref)
+                        field(item, ref, self_produced=produced)
                     for ref in signal_refs:
                         field(item, ref, is_signal=True)
                     if kind == "code":
@@ -845,9 +893,9 @@ def _analyze(resources: dict[str, dict]) -> dict[str, registry.FactorSpec]:
                     if settings_key in resources:
                         item["dependencies"].append(settings_key)
                     for ref in override.get("scoring") or {}:
-                        field(item, str(ref))
+                        field(item, str(ref), self_produced=produced)
                     for ref in _condition_refs(override.get("overlay_filter") or []):
-                        field(item, ref)
+                        field(item, ref, self_produced=produced)
                     for ref in ([] if native_signals else [*(override.get("entry_signals") or []), *(override.get("exit_signals") or [])]):
                         field(item, str(ref), is_signal=True)
                     children = override.get("children") or values.get("META", {}).get("children") or []
@@ -1051,7 +1099,7 @@ def apply_resources(uploads: list[tuple[str, bytes]], *, selected: list[str], ov
             spec = specs.get(pending.pop())
             if spec is None:
                 continue
-            for fid in {*spec.dependencies, *(member for member, _ in spec.components)}:
+            for fid in spec.inputs:
                 if fid in specs and fid not in needed_factors:
                     needed_factors.add(fid)
                     pending.append(fid)

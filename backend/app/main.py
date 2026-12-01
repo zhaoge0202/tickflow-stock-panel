@@ -18,10 +18,12 @@ from app.api import (
     analysis,
     backtest,
     candidate_watch as candidate_watch_api,
+    chart_indicators,
     config_backup,
     data,
     decision,
     definitions,
+    engine_jobs,
     events,
     ext_data,
     ext_pages,
@@ -55,6 +57,7 @@ from app.api import (
     stock_analysis,
     strategy,
     strategy_history,
+    strategy_pool,
     strategy_purchase_marks,
     task_registry,
     trade_ticks,
@@ -72,7 +75,7 @@ from app.extensions.loader import (
     current_extension_context,
     start_backend_extensions,
 )
-from app.frontend_static import FrontendStaticFiles, frontend_file_response
+from app.frontend_static import FrontendStaticFiles, frontend_file_response, root_asset
 from app.jobs import daily_pipeline
 from app.services.daily_health import DailyIntegrityError
 from app.services.heavy_job_limiter import HeavyJobLimitTimeoutError
@@ -150,11 +153,11 @@ async def _application_lifespan(app: FastAPI):
         logger.warning("signal seeding failed (ignored): %s", e)
     # 自定义/复合因子载入注册表 (P3); 单个失败只跳过该因子 (fail-隔离)
     with startup_phase(logger, "custom factor module import"):
-        from app.factors.store import load_into_registry
+        from app.factors.store import load_runtime_registry
 
     try:
         with startup_phase(logger, "custom factor registration"):
-            loaded_factors = load_into_registry(store.data_dir)
+            loaded_factors = load_runtime_registry(store.data_dir)
         if loaded_factors:
             logger.info("custom factors loaded: %s", len(loaded_factors))
     except Exception as exc:  # noqa: BLE001
@@ -371,6 +374,7 @@ async def _application_lifespan(app: FastAPI):
 
     # 扩展数据定时拉取: 在预设配置就绪后启动, 自动调度 enabled 的预设。
     from app.services.ext_pull import pull_scheduler
+    pull_scheduler.set_app_state(app.state)
     pull_scheduler.start(store.data_dir)
     pull_scheduler.refresh(store.data_dir)
     app.state.pull_scheduler = pull_scheduler
@@ -570,9 +574,20 @@ async def _application_lifespan(app: FastAPI):
         current_extension_context(data_dir=store.data_dir, repository=repo),
         extension_registry,
     )
+    pull_scheduler.refresh(store.data_dir)
+    from app.services.engine_jobs.manager import EngineJobManager
+
+    try:
+        app.state.engine_job_manager = EngineJobManager(store.data_dir)
+    except Exception:  # noqa: BLE001 — optional engine service failure must not disable the host
+        app.state.engine_job_manager = None
+        logger.error("独立引擎任务服务启动失败，已有功能继续运行", exc_info=False)
     try:
         yield
     finally:
+        engine_manager = getattr(app.state, "engine_job_manager", None)
+        if engine_manager and not engine_manager.shutdown():
+            logger.warning("独立引擎任务进程尚未退出，保留执行锁")
         repo._on_refresh_done = None  # noqa: SLF001
         wd = getattr(app.state, "watchdog", None)
         if wd:
@@ -665,16 +680,14 @@ async def shared_work_busy_handler(request: Request, exc: WorkBusyError) -> JSON
                         headers={"Retry-After": "3"})
 
 
-# CORS: 允许局域网访问 (自托管场景, 放开所有来源)
-# 注: allow_credentials=True 与 allow_origins=['*'] 不能共存 (浏览器规范),
-# 本项目认证走 header (API Key), 不依赖 cookie, 故关闭 credentials 换取通配来源。
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+# CORS 允许来源白名单: 默认为空 (仅同源访问, 防止任意恶意网页跨域读/写本机面板)。
+# 生产/桌面/Docker/Vite 代理均天然同源; 确有独立外部前端需求时通过 CORS_ALLOW_ORIGINS 配置。
+_CORS_ALLOW_ORIGINS = tuple(
+    origin.strip().rstrip("/")
+    for origin in settings.cors_allow_origins.split(",")
+    if origin.strip() and origin.strip() != "*"
 )
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
 # ================================================================
@@ -736,12 +749,19 @@ async def auth_middleware(request: Request, call_next):
     # CORS 预检不带凭据, 直接放行 (CORSMiddleware 在外层应答)
     if request.method == "OPTIONS":
         return await call_next(request)
+    # 防跨站写请求 (CSRF / 恶意网页直打本机面板): 非 Bearer 写操作拒绝跨站 Origin / Sec-Fetch-Site
+    authz = request.headers.get("authorization", "")
+    if (
+        request.method in _MUTATING_METHODS
+        and not authz.startswith("Bearer ")
+        and auth_api.is_cross_origin_request(request, _CORS_ALLOW_ORIGINS)
+    ):
+        return JSONResponse(status_code=403, content={"detail": "拒绝跨站写请求"})
     # 白名单放行(设密码/登录/探活本身不拦)
     if path.startswith(_AUTH_WHITELIST_PREFIX) or path in _AUTH_WHITELIST_EXACT:
         return await call_next(request)
 
     # ── API Token 通道 (外部调用方; 与密码会话并行, 见 open-platform-plan §4) ──
-    authz = request.headers.get("authorization", "")
     if authz.startswith("Bearer "):
         from app.services import api_gateway
         # 网络门禁先行: 默认仅本机/内网可调 Token 通道 (API_TOKEN_LOCAL_ONLY=0 放开);
@@ -787,10 +807,21 @@ async def auth_middleware(request: Request, call_next):
     return JSONResponse(status_code=401, content={"detail": "未登录或会话已过期"})
 
 
+if _CORS_ALLOW_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(_CORS_ALLOW_ORIGINS),
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+
 # 路由
 app.include_router(core_router)
 app.include_router(auth_api.router)
 app.include_router(kline.router)
+app.include_router(chart_indicators.router)
 app.include_router(watchlist.router)
 app.include_router(screener.router)
 app.include_router(backtest.router)
@@ -814,6 +845,7 @@ app.include_router(data.router)
 app.include_router(ext_data.router)
 app.include_router(ext_pages.router)
 app.include_router(task_registry.router)
+app.include_router(engine_jobs.router)
 app.include_router(financials.router)
 app.include_router(stock_analysis.router)
 app.include_router(market_recap.router)
@@ -821,6 +853,7 @@ app.include_router(settings_api.router)
 app.include_router(upgrade_guard_api.router)
 app.include_router(strategy.router)
 app.include_router(strategy_history.router)
+app.include_router(strategy_pool.router)
 app.include_router(strategy_purchase_marks.router)
 app.include_router(signals.router)
 app.include_router(monitor_rules.router)
@@ -862,7 +895,8 @@ async def openapi_contract_view(tier: str = "a"):
     开放清单的权威来源是 api_gateway 的规则表 — 规则表即契约, 单源维护。
     二开方以此生成客户端; 未出现在此视图的端点属内部实现, 随时变化。
     """
-    spec = app.openapi()
+    # 浅拷贝顶层 dict 避免原地篡改 app.openapi() 缓存, 否则 /docs 和 ?tier=all 会永久丢失非 Tier A 端点。
+    spec = dict(app.openapi())
     if tier == "a":
         from app.services import api_gateway
 
@@ -908,6 +942,7 @@ def _register_static_routes(target: FastAPI, static_dir: Path) -> None:
     """
     # 旧客户端可能缓存了 text/plain 的 JS/CSS。使用版本化资源地址，连带
     # 相对路径动态 import 的分块一起绕过旧缓存；保留 /assets 兼容旧链接。
+    static_dir = static_dir.resolve()
     asset_base = f"/_static/{__version__}/assets"
     if (static_dir / "assets").exists():
         assets = FrontendStaticFiles(directory=static_dir / "assets")
@@ -917,12 +952,12 @@ def _register_static_routes(target: FastAPI, static_dir: Path) -> None:
     @target.get("/{full_path:path}", include_in_schema=False)
     def spa_fallback(full_path: str):
         # 只直出 dist 根目录文件 (单段路径); index.html 仍走下方 no-store 分支。
-        if full_path and "/" not in full_path and full_path not in (".", ".."):
-            asset = static_dir / full_path
-            if full_path != "index.html" and asset.is_file():
+        if full_path != "index.html":
+            asset = root_asset(static_dir, full_path)
+            if asset is not None:
                 return frontend_file_response(asset)
-        index = static_dir / "index.html"
-        if index.exists():
+        index = root_asset(static_dir, "index.html")
+        if index is not None:
             markup = index.read_text(encoding="utf-8")
             for quote in ('"', "'"):
                 markup = markup.replace(f"{quote}/assets/", f"{quote}{asset_base}/")

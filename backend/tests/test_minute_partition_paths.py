@@ -39,9 +39,12 @@ def test_minute_dir_points_at_real_partition_root(tmp_path):
     _write_minute_partition(tmp_path, DAY)
     repo = KlineRepository(DataStore(tmp_path))
 
-    assert repo._minute_dir("stock") == tmp_path / "kline_minute"
+    # 根目录由 Path 拼接 (不是从 glob 字符串 rsplit), Windows 反斜杠下也成立
+    assert repo._minute_dir_for("stock") == tmp_path / "kline_minute"
+    assert repo._minute_dir_for("etf") == tmp_path / "kline_etf_minute"
+    assert repo._minute_dir_for("crypto") == tmp_path / "kline_crypto_minute"
     # 分区目录必须能在该根目录下被枚举出来
-    assert (repo._minute_dir("stock") / f"date={DAY.isoformat()}" / "part.parquet").exists()
+    assert (repo._minute_dir_for("stock") / f"date={DAY.isoformat()}" / "part.parquet").exists()
 
 
 def test_get_minute_by_dates_reads_partition(tmp_path):

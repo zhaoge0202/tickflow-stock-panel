@@ -1,9 +1,9 @@
 import { useState, useEffect, useRef, type ReactNode } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
-  Save, Loader2, Check, Wifi, Eye, EyeOff, Shield, SlidersHorizontal,
+  Save, Loader2, Check, Wifi, Eye, EyeOff, Shield,
   Shuffle, ExternalLink, Trash2, FileCog, RefreshCw,
-  Terminal, ChevronDown, Sparkles, Atom, Waves, Cloud, Gem, Moon,
+  ChevronDown, Sparkles, Copy,
 } from 'lucide-react'
 import { useSettings } from '@/lib/useSharedQueries'
 import { api, type SettingsState, type SponsorModelItem } from '@/lib/api'
@@ -48,8 +48,8 @@ const OPENAI_COMPAT_PROVIDER = 'openai_compat'
 const CODEX_COMMAND = 'codex'
 const DEFAULT_CODEX_MODEL = 'gpt-5.6-sol'
 const DEFAULT_CODEX_REASONING_EFFORT = 'xhigh'
-const DEFAULT_OPENAI_MODEL = 'gpt-5.5'
 const DEFAULT_REASONING_EFFORT = 'high'
+const EMPTY_CUSTOM_DRAFT = { provider: OPENAI_COMPAT_PROVIDER, baseUrl: '', model: '', protocol: 'chat_completions' }
 const SAVED_CODEX_OPTION_VALUE = '__saved_codex_config__'
 const CODEX_REASONING_LABELS: Record<string, string> = {
   high: '高',
@@ -79,13 +79,14 @@ type AiPreset = {
   provider?: string
   url: string
   model: string
+  protocol?: 'chat_completions' | 'responses'
   codexCommand?: string
   website: string
   websiteLabel: string
   description: ReactNode
   custom?: boolean
   sponsor?: boolean
-  icon: React.ComponentType<{ className?: string }>
+  modelCatalog?: 'runninghub'
 }
 
 // 预设卡副行: 服务端点一眼可辨 (自定义/本机 CLI 无域名时给语义文案)
@@ -99,8 +100,36 @@ const presetMeta = (p: AiPreset) => {
   }
 }
 
+/** Modelflare 优惠码: 点击一键复制, 保持 code 节点纯文本便于选中与测试。 */
+function ModelflareCoupon({ code }: { code: string }) {
+  const [copied, setCopied] = useState(false)
+  const handleCopy = async () => {
+    if (await copyText(code)) {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1800)
+    }
+  }
+  return (
+    <span className="mt-2 inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+      <span className="font-medium text-foreground/80">优惠码</span>
+      <button
+        type="button"
+        onClick={handleCopy}
+        title="点击复制优惠码"
+        className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 transition-colors hover:border-amber-500/45 hover:bg-amber-500/15"
+      >
+        <code className="max-w-full select-all break-all font-mono text-[11px] text-amber-600 dark:text-amber-400">{code}</code>
+        {copied
+          ? <Check className="h-3 w-3 shrink-0 text-bear" />
+          : <Copy className="h-3 w-3 shrink-0 text-amber-600/70 dark:text-amber-400/70" />}
+      </button>
+      <span className="text-[11px] text-muted">{copied ? '已复制' : '每位用户限用一次'}</span>
+    </span>
+  )
+}
+
 /** RunningHub 预设描述: 折扣区间取自实时模型定价; 取不到时回退到集中的兜底文案。 */
-function SponsorIntro() {
+function RunningHubIntro() {
   const items = useSponsorModelItems()
   const range = (items && discountRangeLabel(items)) ?? DEEPSEEK_FALLBACK_RANGE
   const maxPct = (items && maxDiscountPct(items)) ?? MAX_DISCOUNT_FALLBACK_PCT
@@ -108,28 +137,64 @@ function SponsorIntro() {
     <>
       本项目赞助商 · OpenAI 兼容中转，单一接口直连 400+ 主流大模型，<span className="font-medium text-amber-600 dark:text-amber-400">Claude、ChatGPT、Gemini</span> 等国际模型直连稳定不掉线。
       <span className="font-medium text-amber-600 dark:text-amber-400">DeepSeek v4.1 Flash {range}</span>，
-      <span className="text-muted">全场最高优惠 {maxPct}%</span>，
-      <span className="font-medium text-amber-600 dark:text-amber-400">邀请链接注册赠送 1000 RH 积分</span><span className="text-muted">(积分可用于视频生成)</span>。
+      <span className="text-muted">全场最高</span><span className="font-medium text-amber-600 dark:text-amber-400">优惠 {maxPct}%</span>，
+      <span>邀请链接注册享</span><span className="font-medium text-amber-600 dark:text-amber-400">首充满减</span><span className="text-muted">(满减额度以官网邀请页为准)</span>。
     </>
   )
 }
 
 const PRESETS: AiPreset[] = [
-  { label: '自定义', url: '', model: '', website: '', websiteLabel: '', description: '不自动填充任何配置，完全手动填写 API 地址、模型和密钥。', custom: true, icon: SlidersHorizontal },
-  { label: 'RunningHub', url: 'https://llm.runninghub.ai/v1', model: 'openai/gpt-6-astra-saver', website: 'https://www.runninghub.ai/zh-cn/call-api/llm/models?source=github&inviteCode=edt5wh7c', websiteLabel: 'www.runninghub.ai · 赞助', sponsor: true, icon: Sparkles, description: <SponsorIntro /> },
-  { label: 'OpenAI', provider: OPENAI_PROVIDER, url: 'https://api.openai.com/v1', model: DEFAULT_OPENAI_MODEL, website: 'https://platform.openai.com/', websiteLabel: 'platform.openai.com', description: 'OpenAI 官方接口，可单独配置模型支持的推理强度。', icon: Atom },
-  { label: 'DeepSeek', url: 'https://api.deepseek.com', model: 'deepseek-v4-pro', website: 'https://www.deepseek.com/', websiteLabel: 'deepseek.com', description: 'DeepSeek 官方 OpenAI 兼容接口。', icon: Waves },
-  { label: '通义千问', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-3.6plus', website: 'https://tongyi.aliyun.com/', websiteLabel: 'tongyi.aliyun.com', description: '阿里云 DashScope 兼容模式接口。', icon: Cloud },
-  { label: '智谱 GLM', url: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-5.2', website: 'https://open.bigmodel.cn/', websiteLabel: 'open.bigmodel.cn', description: '智谱 AI 官方 OpenAI 兼容接口。', icon: Gem },
-  { label: 'Kimi', url: 'https://api.moonshot.cn/v1', model: 'kimi-k2.7-code', website: 'https://platform.moonshot.cn/', websiteLabel: 'platform.moonshot.cn', description: '月之暗面 Moonshot 官方 OpenAI 兼容接口，支持超长上下文。', icon: Moon },
-  { label: 'Codex CLI', provider: CODEX_PROVIDER, url: '', model: DEFAULT_CODEX_MODEL, codexCommand: CODEX_COMMAND, website: 'https://developers.openai.com/codex/noninteractive', websiteLabel: 'codex exec', description: '调用本机 Codex CLI 的 codex exec, 适合已登录 ChatGPT/Codex 的本地环境。', icon: Terminal },
+  { label: '自定义', url: '', model: '', website: '', websiteLabel: '', description: '不自动填充任何配置，完全手动填写 API 地址、模型和密钥。', custom: true },
+  {
+    label: 'Modelflare',
+    url: 'https://modelflare.dev/v1',
+    model: 'gpt-5.6-sol',
+    protocol: 'chat_completions',
+    website: 'https://modelflare.dev/sign-up?partner=CFYSN0AM2APC',
+    websiteLabel: 'modelflare.dev · 赞助',
+    sponsor: true,
+    description: (
+      <>
+        本项目赞助商 · OpenAI 兼容接口，支持 GPT、Claude、Gemini、Grok 等模型。请在支持目标模型的分组下创建 API Key。
+        <span className="mt-1 block">
+          单笔充值满 US$20 解锁 <strong className="font-medium text-amber-600 dark:text-amber-400">GPT 0.015x</strong> 分组，满 US$50 解锁 <strong className="font-medium text-amber-600 dark:text-amber-400">Claude 0.1x</strong> 分组。
+          指定 OpenAI 分组提供 <strong className="font-medium text-amber-600 dark:text-amber-400">65% / 75% / 85%</strong> 每日缓存命中率保障。
+        </span>
+        <ModelflareCoupon code="f1cc942c2f674f568106bb244f0f1ac0" />
+      </>
+    ),
+  },
+  { label: 'RunningHub', url: 'https://llm.runninghub.ai/v1', model: 'openai/gpt-6-astra-saver', website: 'https://www.runninghub.ai/zh-cn/call-api/llm/models?source=github&inviteCode=edt5wh7c', websiteLabel: 'www.runninghub.ai · 赞助', sponsor: true, modelCatalog: 'runninghub', description: <RunningHubIntro /> },
+  {
+    label: 'x6.ai',
+    url: 'https://api.x6.ai/v1',
+    model: 'openai/gpt-6.2-sol-discount',
+    protocol: 'chat_completions',
+    website: 'https://console.x6.ai/register?code=tuSkEebA',
+    websiteLabel: '专属链接注册 · 领 8 折、9 折优惠券',
+    sponsor: true,
+    description: '合作伙伴 · 一个 API Key 通过 OpenAI 兼容接口接入 Claude、GPT、Gemini、Grok 等模型。请填写 x6.ai API Key，并按 Key 的可用范围选择模型。',
+  },
+  { label: 'DeepSeek', url: 'https://api.deepseek.com', model: 'deepseek-v4-pro', website: 'https://www.deepseek.com/', websiteLabel: 'deepseek.com', description: 'DeepSeek 官方 OpenAI 兼容接口。' },
+  { label: '通义千问', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-3.6plus', website: 'https://tongyi.aliyun.com/', websiteLabel: 'tongyi.aliyun.com', description: '阿里云 DashScope 兼容模式接口。' },
+  { label: '智谱 GLM', url: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-5.2', website: 'https://open.bigmodel.cn/', websiteLabel: 'open.bigmodel.cn', description: '智谱 AI 官方 OpenAI 兼容接口。' },
+  { label: 'OpenDesign Go', url: 'https://amr-link.open-design.ai/v1', model: 'deepseek-v4.1-flash', protocol: 'chat_completions', website: 'https://go.open-design.ai/', websiteLabel: 'go.open-design.ai', description: 'OpenDesign Go OpenAI 兼容接口，支持 DeepSeek 等主流语言模型，接口地址已预设。' },
+  { label: 'Codex CLI', provider: CODEX_PROVIDER, url: '', model: DEFAULT_CODEX_MODEL, codexCommand: CODEX_COMMAND, website: 'https://developers.openai.com/codex/noninteractive', websiteLabel: 'codex exec', description: '调用本机 Codex CLI 的 codex exec, 适合已登录 ChatGPT/Codex 的本地环境。' },
 ]
 
 const findPreset = (provider: string, baseUrl: string, codexCommand: string) => PRESETS.find(p => {
   if (p.custom || (p.provider ?? OPENAI_COMPAT_PROVIDER) !== provider) return false
-  if (provider === OPENAI_PROVIDER) return true
   return provider === CODEX_PROVIDER ? p.codexCommand === codexCommand : p.url === baseUrl
 }) ?? PRESETS[0]
+
+function apiOrigin(baseUrl = '') {
+  try {
+    const { protocol, origin } = new URL(baseUrl)
+    return protocol === 'http:' || protocol === 'https:' ? origin : ''
+  } catch {
+    return ''
+  }
+}
 
 export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
   const qc = useQueryClient()
@@ -156,7 +221,7 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [pathCopied, setPathCopied] = useState(false)
   const [reloaded, setReloaded] = useState(false)
-  // 赞助商预设的模型列表下拉（/models 接口 + 关键词过滤）
+  // RunningHub 预设的模型列表下拉（/models 接口 + 关键词过滤）
   const [modelsOpen, setModelsOpen] = useState(false)
   const [modelsLoading, setModelsLoading] = useState(false)
   const [modelsError, setModelsError] = useState('')
@@ -166,10 +231,7 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null)
   const [selectedPresetLabel, setSelectedPresetLabel] = useState(PRESETS[0].label)
-  const directDrafts = useRef({
-    custom: { baseUrl: '', model: '' },
-    openai: { baseUrl: 'https://api.openai.com/v1', model: DEFAULT_OPENAI_MODEL },
-  })
+  const customDraft = useRef({ ...EMPTY_CUSTOM_DRAFT })
   const draftsInitialized = useRef(false)
   // 用户一旦手动交互过(选预设/改字段), settings 快照到达或刷新时不再整段重置表单 —
   // 否则晚到的 s 会把选中的赞助商预设冲回保存态, 正在显示的模型下拉被直接卸载
@@ -181,6 +243,7 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
   const savedCodexProvider = s?.ai_provider === CODEX_PROVIDER
   const configured = s?.ai_configured ?? (savedCodexProvider ? !!(s?.ai_codex_command ?? CODEX_COMMAND) : s?.has_ai_key)
   const selectedPreset = PRESETS.find(p => p.label === selectedPresetLabel) ?? PRESETS[0]
+  const showModelPicker = selectedPreset.modelCatalog === 'runninghub'
   const savedCodexModel = s?.ai_codex_model ?? (savedCodexProvider ? (s?.ai_model ?? '') : '')
   const savedCodexEffort = s?.ai_codex_reasoning_effort ?? ''
   const savedCodexOptionKnown = CODEX_MODEL_OPTIONS.some(option =>
@@ -203,10 +266,14 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
     option.model === codexModel && option.effort === codexReasoningEffort,
   ) ?? CODEX_MODEL_OPTIONS[0]
   const codexModelSelectValue = selectedCodexModelOption.value
-  const canSave = isCodexProvider ? true : !!baseUrl.trim() && !!model.trim()
-  // 测试按钮可用性: codex 恒可(探测 CLI 可用性); 其余需要地址+模型, 且
-  // Key 草稿或已保存至少其一 (留空回退已保存 Key, 改模型/协议不必重输)
-  const canTest = isCodexProvider || (!!baseUrl.trim() && !!model.trim() && (!!apiKey.trim() || !!configured))
+  const draftApiKey = apiKey.trim()
+  const activeOrigin = apiOrigin(baseUrl)
+  // 留空复用已保存的 Key 只适用于同一 API 主机，否则可能把旧 Key 发给另一个服务商。
+  const canReuseSavedKey = !!s?.has_ai_key && !!activeOrigin && activeOrigin === apiOrigin(s.ai_base_url)
+  const needsNewKey = !!s?.has_ai_key && !canReuseSavedKey
+  const hasApiConfig = !!baseUrl.trim() && !!model.trim()
+  const canSave = isCodexProvider || (hasApiConfig && (!!draftApiKey || (!!s && !needsNewKey)))
+  const canTest = isCodexProvider || (hasApiConfig && (!!draftApiKey || canReuseSavedKey))
 
   // 表单 ← settings 快照的单向同步 (初次加载与「从文件重新加载」共用)
   const syncFormFromSettings = (st: SettingsState) => {
@@ -215,19 +282,20 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
     const savedProvider = st.ai_provider ?? OPENAI_COMPAT_PROVIDER
     const savedBaseUrl = unconfigured ? '' : (st.ai_base_url ?? '')
     const savedOpenAIModel = unconfigured ? '' : (st.ai_openai_model ?? (savedProvider !== CODEX_PROVIDER ? st.ai_model : '') ?? '')
+    const savedProtocol = st.ai_protocol ?? 'chat_completions'
     const savedPreset = unconfigured ? PRESETS[0] : findPreset(savedProvider, savedBaseUrl, st.ai_codex_command ?? CODEX_COMMAND)
     if (!draftsInitialized.current) {
-      const officialOpenAI = PRESETS.find(p => p.provider === OPENAI_PROVIDER)
-      if (savedProvider === OPENAI_PROVIDER || (savedProvider === CODEX_PROVIDER && savedBaseUrl === officialOpenAI?.url)) {
-        directDrafts.current.openai = { baseUrl: savedBaseUrl, model: savedOpenAIModel }
-      } else if (findPreset(OPENAI_COMPAT_PROVIDER, savedBaseUrl, CODEX_COMMAND).custom) {
-        directDrafts.current.custom = { baseUrl: savedBaseUrl, model: savedOpenAIModel }
+      const apiProvider = savedProvider === CODEX_PROVIDER
+        ? (savedBaseUrl === 'https://api.openai.com/v1' ? OPENAI_PROVIDER : OPENAI_COMPAT_PROVIDER)
+        : savedProvider
+      if (findPreset(apiProvider, savedBaseUrl, CODEX_COMMAND).custom) {
+        customDraft.current = { provider: apiProvider, baseUrl: savedBaseUrl, model: savedOpenAIModel, protocol: savedProtocol }
       }
       draftsInitialized.current = true
     }
     setProvider(savedProvider)
     setSelectedPresetLabel(savedPreset.label)
-    setProtocol(savedProvider === CODEX_PROVIDER ? 'chat_completions' : (st.ai_protocol ?? 'chat_completions'))
+    setProtocol(savedProvider === CODEX_PROVIDER ? 'chat_completions' : savedProtocol)
     setBaseUrl(savedBaseUrl)
     setModel(savedOpenAIModel)
     setReasoningEffort(st.ai_reasoning_effort ?? DEFAULT_REASONING_EFFORT)
@@ -278,7 +346,7 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
   const payload = () => ({
     provider,
     base_url: baseUrl,
-    api_key: apiKey || undefined,
+    api_key: draftApiKey || undefined,
     model: isCodexProvider ? codexModel : model,
     ...( !isCodexProvider ? { protocol } : {}),
     ...(isOpenAIProvider ? { reasoning_effort: reasoningEffort } : {}),
@@ -306,13 +374,13 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
         ai_codex_model: result.ai_codex_model ?? codexModel,
         ai_codex_command: result.ai_codex_command ?? (isCodexProvider ? CODEX_COMMAND : codexCommand),
         ai_codex_reasoning_effort: result.ai_codex_reasoning_effort ?? (isCodexProvider ? codexReasoningEffort : ''),
-        ai_configured: result.ai_configured ?? (isCodexProvider ? true : (apiKey ? true : prev.ai_configured)),
+        ai_configured: result.ai_configured ?? (isCodexProvider || !!draftApiKey ? true : prev.ai_configured),
         ai_max_output_tokens: result.ai_max_output_tokens ?? toPositiveInt(maxOutputTokens),
         ai_context_window: result.ai_context_window ?? toPositiveInt(contextWindow),
         ai_round_checkpoint: result.ai_round_checkpoint ?? toIntAllowZero(roundCheckpoint),
-        ...(apiKey ? {
+        ...(draftApiKey ? {
           has_ai_key: true,
-          ai_api_key_masked: `${apiKey.slice(0, 4)}......${apiKey.slice(-4)}`,
+          ai_api_key_masked: `${draftApiKey.slice(0, 4)}......${draftApiKey.slice(-4)}`,
         } : {}),
       } : prev)
       qc.invalidateQueries({ queryKey: QK.settings })
@@ -335,10 +403,7 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
       setCodexModel('')
       setCodexReasoningEffort('')
       setCodexCommand(CODEX_COMMAND)
-      directDrafts.current = {
-        custom: { baseUrl: '', model: '' },
-        openai: { baseUrl: 'https://api.openai.com/v1', model: DEFAULT_OPENAI_MODEL },
-      }
+      customDraft.current = { ...EMPTY_CUSTOM_DRAFT }
       setMaxOutputTokens('16384')
       setContextWindow('128000')
       setRoundCheckpoint('100')
@@ -378,12 +443,7 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
   const handlePreset = (p: AiPreset) => {
     userEditedRef.current = true
     setSelectedPresetLabel(p.label)
-    if (p.custom) {
-      setProvider(OPENAI_COMPAT_PROVIDER)
-      setBaseUrl(directDrafts.current.custom.baseUrl)
-      setModel(directDrafts.current.custom.model)
-      return
-    }
+    setTestResult(null)
     if (p.provider === CODEX_PROVIDER) {
       setProvider(CODEX_PROVIDER)
       setCodexModel(p.model)
@@ -391,32 +451,38 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
       setCodexCommand(CODEX_COMMAND)
       return
     }
-    const nextProvider = p.provider ?? OPENAI_COMPAT_PROVIDER
-    setProvider(nextProvider)
-    if (nextProvider === OPENAI_PROVIDER) {
-      setBaseUrl(directDrafts.current.openai.baseUrl)
-      setModel(directDrafts.current.openai.model)
-    } else {
-      setBaseUrl(p.url)
-      setModel(p.model)
+    const nextDraft = p.custom ? customDraft.current : {
+      provider: p.provider ?? OPENAI_COMPAT_PROVIDER,
+      baseUrl: p.url,
+      model: p.model,
+      protocol: p.protocol,
     }
+    if (apiOrigin(nextDraft.baseUrl) !== activeOrigin) setApiKey('')
+    setProvider(nextDraft.provider)
+    setBaseUrl(nextDraft.baseUrl)
+    setModel(nextDraft.model)
+    if (nextDraft.protocol) setProtocol(nextDraft.protocol)
   }
 
   const handleBaseUrlChange = (value: string) => {
     userEditedRef.current = true
     setBaseUrl(value)
-    if (selectedPreset.custom) directDrafts.current.custom.baseUrl = value
-    if (isOpenAIProvider) directDrafts.current.openai.baseUrl = value
+    if (selectedPreset.custom) customDraft.current.baseUrl = value
   }
 
   const handleModelChange = (value: string) => {
     userEditedRef.current = true
     setModel(value)
-    if (selectedPreset.custom) directDrafts.current.custom.model = value
-    if (isOpenAIProvider) directDrafts.current.openai.model = value
+    if (selectedPreset.custom) customDraft.current.model = value
   }
 
-  // 赞助商预设: 经后端代理拉取 /models 全量模型列表供下拉选择
+  const handleProtocolChange = (value: string) => {
+    userEditedRef.current = true
+    setProtocol(value)
+    if (selectedPreset.custom) customDraft.current.protocol = value
+  }
+
+  // 经后端代理拉取 RunningHub 的 /models 全量列表供下拉选择
   // (浏览器直连会被 RunningHub 网关按 Origin 过滤, 只返回国产模型)
   const fetchModelOptions = async () => {
     setModelsError('')
@@ -465,7 +531,7 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
           provider,
           ...(isCodexProvider ? {} : { base_url: baseUrl.trim(), protocol }),
           model: (isCodexProvider ? codexModel : model).trim(),
-          ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+          ...(draftApiKey ? { api_key: draftApiKey } : {}),
         },
         // codex 探测是真实最小 exec (CLI 启动+一次生成), 默认 30s 会掐断
         isCodexProvider ? { timeoutMs: 90_000 } : undefined,
@@ -495,7 +561,7 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2.5">
             <Sparkles className="h-4 w-4 shrink-0 text-secondary" />
-            <h2 className="text-sm font-medium text-foreground">AI 服务</h2>
+            <h2 className="text-sm font-medium text-foreground">AI 设置</h2>
           </div>
           <div className="mt-2 flex items-center gap-2">
             <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${configured ? 'bg-bear' : 'bg-warning'}`} />
@@ -514,14 +580,14 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
         </div>
         <div className="flex shrink-0 items-center gap-2 pt-0.5">
           {testResult && (
-            <span title="测试只验证当前表单, 不会保存配置; 通过后请点「保存配置」生效"
+            <span role="status" title="测试只验证当前表单, 不会保存配置; 通过后请点「保存配置」生效"
               className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] ${testResult.ok ? 'border-bear/25 bg-bear/[0.06] text-bear' : 'border-danger/25 bg-danger/[0.06] text-danger'}`}>
               <span className={`h-1 w-1 rounded-full ${testResult.ok ? 'bg-bear' : 'bg-danger'}`} />
-              {testResult.msg}
+              {testResult.ok ? testResult.msg : '测试失败'}
             </span>
           )}
           {(configured || canTest) && (
-            <button onClick={handleTest} disabled={testing}
+            <button onClick={handleTest} disabled={testing || !canTest}
               title="测试当前表单的连接, 不保存配置"
               className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs text-secondary transition-colors hover:bg-elevated hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-offset-1 focus-visible:ring-offset-surface active:scale-[0.98] disabled:opacity-50">
               {testing ? <Loader2 className="h-3 w-3 animate-spin" /> : <Wifi className="h-3 w-3" />}
@@ -532,55 +598,66 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
       </div>
 
       <section className="overflow-hidden rounded-card border border-border bg-surface">
-        {/* 服务商 */}
+        {/* 服务商: 统一简洁自适应宽度胶囊, 保持自然流式排布 */}
         <div className="px-5 py-4">
-          <SectionHeader label="服务商" />
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="mb-3 flex items-center justify-between gap-3">
+            <SectionHeader label="服务商" inline />
+            {selectedPreset && (
+              <span className="truncate font-mono text-[11px] text-muted">
+                {presetMeta(selectedPreset)}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
             {PRESETS.map(p => {
               const active = selectedPreset?.label === p.label
-              const Icon = p.icon
               return (
-                <button key={p.label} type="button" onClick={() => handlePreset(p)} aria-pressed={active}
-                  className={`group relative flex flex-col gap-1.5 rounded-lg border p-2.5 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-offset-1 focus-visible:ring-offset-surface active:scale-[0.98] ${
+                <button
+                  key={p.label}
+                  type="button"
+                  onClick={() => handlePreset(p)}
+                  aria-pressed={active}
+                  title={presetMeta(p)}
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-4 text-[13px] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 active:scale-[0.97] ${
                     active
-                      ? 'border-accent/60 bg-accent/[0.09] shadow-[0_0_0_1px_rgba(59,130,246,0.12),0_0_12px_-3px_rgba(59,130,246,0.45)]'
-                      : 'border-border/60 bg-base/40 hover:border-accent/30 hover:bg-base'
-                  }`}>
-                  {/* 选中标记: 8 张卡同构时仅靠描边难以辨认, 左上角给一道主色竖标 */}
-                  <span aria-hidden="true"
-                    className={`absolute left-0 top-1/2 h-5 w-[2px] -translate-y-1/2 rounded-r-full bg-accent transition-opacity duration-150 ${
-                      active ? 'opacity-100' : 'opacity-0'
-                    }`} />
-                  <span className="flex items-center gap-2">
-                    <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors ${
-                      active ? 'bg-accent/20 text-accent' : 'bg-elevated/60 text-muted group-hover:text-secondary'
+                      ? 'border-accent bg-accent/10 font-medium text-accent'
+                      : 'border-border/50 bg-elevated/45 text-secondary hover:border-border hover:bg-elevated hover:text-foreground'
+                  }`}
+                >
+                  <span className="whitespace-nowrap">{p.label}</span>
+                  {p.sponsor && (
+                    <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none ${
+                      active
+                        ? 'bg-amber-500/20 text-amber-600 dark:text-amber-400'
+                        : 'bg-amber-500/12 text-amber-600/90 dark:text-amber-400/90'
                     }`}>
-                      <Icon className="h-3.5 w-3.5" />
+                      优惠
                     </span>
-                    <span className={`truncate text-xs font-medium ${active ? 'text-foreground' : 'text-secondary'}`}>{p.label}</span>
-                    {p.sponsor && <span className="ml-auto shrink-0 rounded-full bg-amber-400/15 px-1.5 py-px text-[9px] font-semibold leading-none text-amber-600 dark:text-amber-400">优惠</span>}
-                  </span>
-                  <span className="truncate font-mono text-[10px] text-muted">{presetMeta(p)}</span>
+                  )}
                 </button>
               )
             })}
           </div>
-          {selectedPreset && (
-            <div className="mt-2.5 rounded-lg bg-base/40 px-3.5 py-2.5">
-              <p className="text-[11px] leading-relaxed text-secondary">{selectedPreset.description}</p>
-              {selectedPreset.website && (
-                <a href={selectedPreset.website} target="_blank" rel="noreferrer"
-                  className={`mt-1.5 inline-flex items-center gap-1 text-[11px] transition-colors ${selectedPreset.sponsor ? 'font-medium text-orange-500 hover:text-orange-600 dark:text-orange-400 dark:hover:text-orange-300' : 'text-muted hover:text-accent'}`}>
-                  {selectedPreset.websiteLabel}
-                  <ExternalLink className="h-3 w-3" />
-                </a>
-              )}
-            </div>
-          )}
         </div>
-      </section>
 
-      <section className="overflow-hidden rounded-card border border-border bg-surface">
+        {/* 选中服务商说明条: 统一左侧上下结构与琥珀色官网按钮 */}
+        {selectedPreset && (
+          <div className="border-y border-border/40 bg-elevated/35 px-5 py-3 dark:bg-base/45">
+            <p className="text-xs leading-relaxed text-secondary">{selectedPreset.description}</p>
+            {selectedPreset.website && (
+              <a
+                href={selectedPreset.website}
+                target="_blank"
+                rel="noreferrer"
+                className="mt-2 inline-flex items-center gap-1 rounded-md border border-amber-500/25 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-600 transition-colors hover:border-amber-500/45 hover:bg-amber-500/15 dark:text-amber-400"
+              >
+                {selectedPreset.websiteLabel}
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            )}
+          </div>
+        )}
+
         {/* 接口配置 */}
         <div className="px-5 py-4">
           {/* 标题行: 左侧区段名, 右侧请求方式 (属于本区段内可编辑项, 与下方表单同组) */}
@@ -590,7 +667,7 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
               <div className="ml-auto flex items-center rounded-full border border-border/40 bg-base/50 p-0.5"
                 title="Chat Completions 兼容面最广; Responses 为 OpenAI 官方新协议, 仅官方及少数网关支持。不确定就保持默认。">
                 {(['chat_completions', 'responses'] as const).map(p => (
-                  <button key={p} type="button" onClick={() => setProtocol(p)} aria-pressed={protocol === p}
+                  <button key={p} type="button" onClick={() => handleProtocolChange(p)} aria-pressed={protocol === p}
                     className={`rounded-full px-2.5 py-1 font-mono text-[10px] leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${
                       protocol === p ? 'bg-accent/15 text-accent' : 'text-muted hover:text-secondary'
                     }`}>
@@ -642,14 +719,14 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
                 </Field>
                 <Field label="模型">
                   <div ref={modelBoxRef} className="relative">
-                    <input type="text" value={model} onChange={e => handleModelChange(e.target.value)} placeholder="gpt-5.6-sol" className={`${INPUT_CLS} ${selectedPreset?.sponsor ? 'pr-9' : ''}`} />
-                    {selectedPreset?.sponsor && (
+                    <input type="text" value={model} onChange={e => handleModelChange(e.target.value)} placeholder="gpt-5.6-sol" className={`${INPUT_CLS} ${showModelPicker ? 'pr-9' : ''}`} />
+                    {showModelPicker && (
                       <button type="button" onClick={fetchModelOptions} aria-label="获取模型列表"
                         className="absolute right-1.5 top-1/2 flex h-6 w-7 -translate-y-1/2 items-center justify-center rounded-md border border-border/40 bg-base text-muted transition-colors hover:border-accent/40 hover:text-accent">
                         {modelsLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ChevronDown className="h-3.5 w-3.5" />}
                       </button>
                     )}
-                    {selectedPreset?.sponsor && modelsOpen && (
+                    {showModelPicker && modelsOpen && (
                       <div className="absolute z-20 mt-1 w-full rounded-lg border border-border/40 bg-base shadow-lg">
                         <div className="border-b border-border/30 p-2">
                           <input type="text" value={modelFilter} onChange={e => setModelFilter(e.target.value)}
@@ -719,9 +796,9 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
                 </div>
               )}
 
-              <Field label="API Key">
+              <Field label="API Key" hint={needsNewKey ? '切换 API 主机后，请填写该服务商的 API Key。' : undefined}>
                 <div className="relative">
-                  <input type={showKey ? 'text' : 'password'} value={apiKey} onChange={e => setApiKey(e.target.value)} placeholder={configured ? `${s?.ai_api_key_masked} · 留空不修改` : 'sk-...'} className={`${INPUT_CLS} pr-9`} />
+                  <input type={showKey ? 'text' : 'password'} value={apiKey} onChange={e => setApiKey(e.target.value)} placeholder={canReuseSavedKey ? `${s?.ai_api_key_masked} · 留空不修改` : 'sk-...'} className={`${INPUT_CLS} pr-9`} />
                   <button onClick={() => setShowKey(v => !v)} className="absolute right-2 top-1/2 -translate-y-1/2 text-muted/40 hover:text-muted" tabIndex={-1} aria-label={showKey ? '隐藏' : '显示'}>
                     {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                   </button>
@@ -784,10 +861,10 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
             </p>
           </div>
           <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-            {testResult && (
+            {testResult?.ok && (
               <span title="测试只验证当前表单, 不会保存配置; 通过后请点「保存配置」生效"
-                className={`inline-flex max-w-[280px] items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] ${testResult.ok ? 'border-bear/25 bg-bear/[0.06] text-bear' : 'border-danger/25 bg-danger/[0.06] text-danger'}`}>
-                <span className={`h-1 w-1 shrink-0 rounded-full ${testResult.ok ? 'bg-bear' : 'bg-danger'}`} />
+                className="inline-flex max-w-[280px] items-center gap-1.5 rounded-full border border-bear/25 bg-bear/[0.06] px-2 py-0.5 text-[10px] text-bear">
+                <span className="h-1 w-1 shrink-0 rounded-full bg-bear" />
                 <span className="min-w-0 truncate">{testResult.msg}</span>
               </span>
             )}
@@ -807,6 +884,12 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
             </button>
           </div>
         </div>
+
+        {testResult && !testResult.ok && (
+          <div role="alert" className="mx-5 mb-4 whitespace-pre-wrap rounded-lg bg-danger/10 px-3 py-2 text-sm leading-6 text-danger [overflow-wrap:anywhere]">
+            {testResult.msg}
+          </div>
+        )}
 
         {/* 配置文件: Key 统一存放位置, 支持外部编辑后热加载 */}
         {s?.secrets_path && (

@@ -1,9 +1,9 @@
 """扩展数据创建与拉取配置的共享校验契约。"""
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class FieldDef(BaseModel):
@@ -38,13 +38,21 @@ class PullAuthReq(BaseModel):
 
 class PullConfigReq(BaseModel):
     """定时拉取配置请求。"""
-    url: str = Field(..., min_length=1)
+    url: str = ""
+    # 扩展采集器 ID (如 "auction_scan.market_925"); 与 url 二选一;
+    # 缺省 (None) 时 PUT /pull 会保留已有 collector (与 fanout/auth 同口径)
+    collector: str | None = Field(None, max_length=128)
+    # 采集器参数字典; 缺省 (None) 时 PUT /pull 保留已有配置
+    collector_params: dict[str, Any] | None = None
     method: str = "GET"
     headers: dict[str, str] | None = None
     body: str | None = None
     response_path: str = ""          # dot-path to rows array
     field_map: dict[str, str] | None = None  # external → internal field name
     schedule_minutes: int = Field(1440, ge=1)
+    # 间隔秒数 (10~2592000): 配置后优先于 schedule_minutes 生效 (秒级拉取,
+    # 如集合竞价 30s 快照); null = 沿用 schedule_minutes (存量配置与旧导出包)
+    schedule_seconds: int | None = Field(None, ge=10, le=2_592_000)
     enabled: bool = False
     # 每日固定拉取时刻 "HH:MM" (北京时间): 配置后按墙钟每天该时刻拉一次,
     # 忽略 schedule_minutes; null = 间隔制 (清除固定时刻)
@@ -87,3 +95,9 @@ class PullConfigReq(BaseModel):
     max_pages: int = Field(20, ge=1, le=200)
     # 两级拉取配方 (目录 → 逐条目明细); 缺省 (None) = 保留现有配置
     fanout: dict | None = None
+
+    @model_validator(mode="after")
+    def _require_source(self) -> PullConfigReq:
+        if not (self.url or "").strip() and not (self.collector or "").strip():
+            raise ValueError("必须配置拉取 URL 或扩展采集器 collector")
+        return self

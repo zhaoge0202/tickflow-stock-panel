@@ -8,13 +8,19 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import logging
+import os
 import shutil
+import threading
 import time
 import uuid
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
+from datetime import time as clock_time
 from pathlib import Path
+from typing import NamedTuple
 
 import polars as pl
 
@@ -32,13 +38,13 @@ from app.data_providers.minute_normalizer import (
 from app.data_providers.minute_stream import iter_minute_frames
 from app.indicators.pipeline import filter_halt_days
 from app.market_time import CN_TZ, cn_now, cn_today, is_trading_weekday
-from app.parquet import atomic_update_parquet, atomic_write_parquet, scan_daily_parquet
+from app.parquet import atomic_write_parquet, parquet_glob, scan_daily_parquet
 from app.services import minute_adjust, preferences
 from app.services.shared_work import SharedWork, WorkBusyError
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
 from app.tickflow.rate_limits import chunked, resolve_limit, sleep_between_batches
-from app.tickflow.repository import KlineRepository, replace_with_retry
+from app.tickflow.repository import KlineRepository
 from app.tickflow.request_guard import (
     SDKCallTimeoutError as SDKCallTimeoutError,
 )
@@ -76,6 +82,23 @@ def _atomic_write_parquet(df: pl.DataFrame, out) -> None:
     统一委托给 app.parquet.atomic_write_parquet 保证进程安全。
     """
     atomic_write_parquet(df, out)
+
+
+# 同一日期分区的读-改-写必须在进程内串行: 单股自动补齐与全量同步会并发写同一天
+# 分区, 各自读到旧基底后各写一次就会互相覆盖丢数据。落盘本身仍走
+# _atomic_write_parquet (跨进程文件锁 + 临时文件原子替换)。
+_PARTITION_LOCKS_GUARD = threading.Lock()
+_PARTITION_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _partition_write_lock(out: Path) -> threading.Lock:
+    key = os.path.abspath(out)
+    with _PARTITION_LOCKS_GUARD:
+        lock = _PARTITION_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PARTITION_LOCKS[key] = lock
+        return lock
 
 
 # 标准列(无论 SDK 返回什么形状,我们把它规范成这套)
@@ -132,7 +155,7 @@ def _instruments_symbol_index(data_dir) -> dict[str, list[str]] | None:
     if not path.exists():
         return None
     try:
-        symbols = pl.read_parquet(path, columns=["symbol"])["symbol"].drop_nulls().to_list()
+        symbols = pl.read_parquet(path, glob=False, columns=["symbol"])["symbol"].drop_nulls().to_list()
     except Exception as e:
         logger.warning("instruments 维表读取失败, 裸符号无法补全后缀: %s", e)
         return None
@@ -411,8 +434,8 @@ def sync_and_persist_daily_batch(
             if "symbol" in df.columns:
                 seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
             repo.append_daily(df)
-            d = repo.store.data_dir.as_posix()
-            repo.refresh_view("kline_daily", f"{d}/kline_daily/**/*.parquet")
+            d = repo.store.data_dir
+            repo.refresh_view("kline_daily", parquet_glob(d / "kline_daily"))
             return _finalize(df.height)
         # 自定义源未配置 daily → 回退 TickFlow
 
@@ -440,8 +463,8 @@ def sync_and_persist_daily_batch(
 
     repo.append_daily(df)
 
-    d = repo.store.data_dir.as_posix()
-    repo.refresh_view("kline_daily", f"{d}/kline_daily/**/*.parquet")
+    d = repo.store.data_dir
+    repo.refresh_view("kline_daily", parquet_glob(d / "kline_daily"))
 
     return _finalize(df.height)
 
@@ -456,34 +479,38 @@ def _persist_daily_chunks(chunks, repo: KlineRepository) -> int:
         for index, df in enumerate(chunks):
             if df.is_empty():
                 continue
-            for date_df in df.partition_by("date"):
-                dt = date_df["date"][0]
-                ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
-                out = root / f"date={ds}" / f"part-{index}.parquet"
+            # Buffer one month per provider batch. Publishing still works a
+            # month at a time and each day lands as one canonical partition.
+            buffered = df.with_columns(pl.col("date").dt.strftime("%Y-%m").alias("_staging_month"))
+            for month_df in buffered.partition_by("_staging_month"):
+                month = month_df["_staging_month"][0]
+                out = root / f"month={month}" / f"part-{index:08d}.parquet"
                 out.parent.mkdir(parents=True, exist_ok=True)
-                date_df.write_parquet(out)
-                written += date_df.height
+                month_df.drop("_staging_month").write_parquet(out)
+                written += month_df.height
 
-        for date_dir in sorted(root.glob("date=*")):
-            files = sorted(date_dir.glob("*.parquet"))
+        for month_dir in sorted(root.glob("month=*")):
+            files = sorted(month_dir.glob("*.parquet"))
             if not files:
                 continue
-            target_dir = repo.store.data_dir / "kline_daily" / date_dir.name
-            target_dir.mkdir(parents=True, exist_ok=True)
-            existing = sorted(target_dir.glob("*.parquet"))
-            if not existing:
-                for index, staged in enumerate(files):
-                    replace_with_retry(staged, target_dir / f"part-stream-{index}.parquet")
-                continue
-            # 当天分区可能混有实时快照写的 quote_ts 列, 按存储 schema 读才不抛 SchemaError。
-            base = scan_daily_parquet(existing).collect(engine="streaming")
-            incoming = pl.scan_parquet(files).collect(engine="streaming")
-            merged = pl.concat([base, incoming], how="diagonal_relaxed").unique(
-                subset=["symbol", "date"], keep="last"
+            incoming_month = (
+                pl.concat([pl.scan_parquet(path, glob=False) for path in files], how="diagonal_relaxed")
+                .collect(engine="streaming")
+                .sort("date", maintain_order=True)
             )
-            repo.append_daily(merged)
-            for part in target_dir.glob("part-stream-*.parquet"):
-                part.unlink(missing_ok=True)
+            for incoming in incoming_month.partition_by("date"):
+                dt = incoming["date"][0]
+                ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
+                target_dir = repo.store.data_dir / "kline_daily" / f"date={ds}"
+                existing = sorted(target_dir.glob("*.parquet"))
+                if existing:
+                    # 当天分区可能混有实时快照的 quote_ts 列，按存储 schema 合并。
+                    base = scan_daily_parquet(existing, glob=False).collect(engine="streaming")
+                    incoming = pl.concat([base, incoming], how="diagonal_relaxed")
+                merged = incoming.unique(subset=["symbol", "date"], keep="last")
+                repo.append_daily(merged)
+                for part in target_dir.glob("part-stream-*.parquet"):
+                    part.unlink(missing_ok=True)
     finally:
         shutil.rmtree(root, ignore_errors=True)
         with contextlib.suppress(OSError):
@@ -693,7 +720,7 @@ def _merge_adj_factor_store(out: Path, new_data: pl.DataFrame) -> tuple[int, lis
     if not out.exists():
         _atomic_write_parquet(new_data.sort(["symbol", "trade_date"]), out)
         return new_data.height, sorted(new_data["symbol"].unique().to_list())
-    existing = pl.read_parquet(out)
+    existing = pl.read_parquet(out, glob=False)
     before = existing.height
     # ex_factor 变化判定 (明细回填不算): 与存量按 (symbol, trade_date) 对齐,
     # 旧值缺失 (新事件) 或值差超容差即视为变化。
@@ -821,11 +848,12 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
 
 # ===== 分钟 K 同步 =====
 
-def _write_minute_partition(df: pl.DataFrame, minute_dir) -> int:
-    """按 _trade_date 分区落盘分钟 K (读旧→concat→unique→原子写)。返回写入行数。
-
-    抽自原 sync_and_persist_minute 末尾的循环, 供流式落盘 (每段一次) 与一次性迁移共用。
-    """
+def _write_minute_partition(df: pl.DataFrame, minute_dir: Path, *, missing_only: bool = False) -> int:
+    """按日期原子合并。普通同步返回写入分区行数，定日修补与旧分区迁移只统计新增。"""
+    if df.is_empty():
+        return 0
+    keys = ["symbol", "datetime"]
+    df = df.drop_nulls(keys)
     if df.is_empty():
         return 0
     df = df.with_columns(pl.col("datetime").dt.date().alias("_trade_date"))
@@ -834,24 +862,35 @@ def _write_minute_partition(df: pl.DataFrame, minute_dir) -> int:
         trade_date = day_df["_trade_date"][0]
         out = minute_dir / f"date={trade_date}" / "part.parquet"
         incoming = day_df.drop("_trade_date")
-
-        def merge(existing: pl.DataFrame, incoming: pl.DataFrame = incoming) -> pl.DataFrame:
-            if existing.is_empty():
-                return incoming.sort(["symbol", "datetime"])
-            if "datetime" in existing.columns:
-                existing = existing.filter(pl.col("datetime").is_not_null())
-            # 只对本次触及的 symbol 合并去重, 未触及行原样保留: 单股补齐时避免
-            # 为合并几行数据把全市场分区整体 unique 的写放大 (issue #305)。
-            touched = incoming["symbol"].unique().to_list()
-            same = existing.filter(pl.col("symbol").is_in(touched))
-            other = existing.filter(~pl.col("symbol").is_in(touched))
-            merged = pl.concat([same, incoming], how="diagonal_relaxed").unique(
-                subset=["symbol", "datetime"], keep="last",
-            )
-            return pl.concat([other, merged], how="diagonal_relaxed").sort(["symbol", "datetime"])
-
-        _, after = atomic_update_parquet(out, merge)
-        written += after
+        if missing_only:
+            incoming = incoming.unique(subset=keys, keep="last")
+        # 读-改-写整段持锁: 单股自动补齐与全量同步可能同时写同一日期分区,
+        # 只在写侧加锁会让两次读改写互相覆盖丢数据 (并发隔离回归测试的落点)。
+        with _partition_write_lock(out):
+            if out.exists():
+                existing = pl.read_parquet(out, glob=False).filter(pl.col("datetime").is_not_null())
+                if missing_only:
+                    # 老分区可能用毫秒，新数据用微秒。按北京墙钟对齐后仅插入缺失键。
+                    incoming = incoming.with_columns(pl.col("datetime").cast(pl.Datetime("us")))
+                    existing_keys = existing.select("symbol", pl.col("datetime").cast(pl.Datetime("us")))
+                    incoming = incoming.join(existing_keys, on=keys, how="anti")
+                    if incoming.is_empty():
+                        continue
+                    merged = pl.concat([existing, incoming], how="diagonal_relaxed")
+                else:
+                    # 普通同步允许更新已存在的分钟，只对本次触及的 symbol 合并去重,
+                    # 未触及行原样保留: 单股补齐时避免整分区 unique 的写放大 (issue #305)。
+                    touched = pl.col("symbol").is_in(incoming["symbol"].unique().to_list())
+                    updated = pl.concat([existing.filter(touched), incoming], how="diagonal_relaxed")
+                    merged = pl.concat(
+                        [existing.filter(~touched), updated.unique(subset=keys, keep="last")],
+                        how="diagonal_relaxed",
+                    )
+            else:
+                merged = incoming
+            out.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_parquet(merged.sort(keys), out)
+        written += incoming.height if missing_only else merged.height
     return written
 
 
@@ -862,6 +901,31 @@ def _selected_minute_provider_name() -> str:
     if saved != "tickflow" and selected == "tickflow":
         return f"unavailable:{saved}"
     return selected
+
+
+class MinuteSourceStamp(NamedTuple):
+    data_dir: Path
+    provider: str
+    fingerprint: bytes
+
+
+def minute_source_stamp() -> MinuteSourceStamp:
+    """分钟请求只随当前分钟源、该源的配置和凭据失效。"""
+    from app import secrets_store
+    from app.config import settings
+
+    name = _selected_minute_provider_name()
+    if name == "tickflow":
+        from app.tickflow.client import PAID_ENDPOINT
+
+        endpoint = secrets_store.load().get("tickflow_base_url") or PAID_ENDPOINT
+        config = (endpoint, secrets_store.get_tickflow_key())
+        fingerprint = hashlib.sha256(json.dumps(config).encode()).digest()
+    else:
+        from app.data_providers import custom
+
+        fingerprint = custom.minute_config_fingerprint(name)
+    return MinuteSourceStamp(settings.data_dir, name, fingerprint)
 
 
 def _resolve_minute_provider(
@@ -1375,12 +1439,12 @@ def fetch_minute_single(
     capset: CapabilitySet,
     raw_basis: bool = False,
 ) -> pl.DataFrame:
-    source = preferences.data_source_stamp()
-    key = (source, capset, _selected_minute_provider_name(), symbol, trade_date, asset_type, raw_basis)
+    source = minute_source_stamp()
+    key = (source, capset, symbol, trade_date, asset_type, raw_basis)
 
     def fetch():
         frame = _fetch_minute_single(symbol, trade_date, asset_type, capset=capset, raw_basis=raw_basis)
-        if source != preferences.data_source_stamp():
+        if source != minute_source_stamp():
             raise WorkBusyError("分钟数据源配置已变化，请重新加载")
         return frame
 
@@ -1510,74 +1574,44 @@ def _cleanup_null_datetime_minute(repo: KlineRepository) -> None:
             "SELECT count(*) AS total, count(datetime) AS non_null FROM kline_minute"
         )
         if row and row[0] > 0 and (row[1] is None or row[1] == 0):
-            # 全部 datetime 为 null — 清除所有分钟 K parquet
-            n = 0
-            for f in minute_dir.rglob("*.parquet"):
-                f.unlink()
-                n += 1
-            logger.info("cleaned %d corrupted minute-K parquet files (null datetime)", n)
+            # 视图可能滞后于刚写入的分区，在写锁内按实际文件确认再清理。
+            with repo._write_lock:
+                for part in minute_dir.rglob("*.parquet"):
+                    times = pl.read_parquet(part, glob=False, columns=["datetime"])["datetime"]
+                    if len(times) and times.null_count() == len(times):
+                        part.unlink()
     except Exception as e:  # noqa: BLE001
         logger.debug("minute cleanup check failed: %s", e)
 
 
-def _migrate_symbol_to_date_partition(repo: KlineRepository) -> None:
+def _migrate_symbol_to_date_partition(repo: KlineRepository, minute_table: str = "kline_minute") -> bool:
     """将旧版 symbol= 分区迁移为 date= 分区。迁移完成后删除旧目录。"""
-    minute_dir = repo.store.data_dir / "kline_minute"
-    if not minute_dir.exists():
-        return
-
-    old_dirs = [d for d in minute_dir.iterdir() if d.is_dir() and d.name.startswith("symbol=")]
-    if not old_dirs:
-        return
-
-    logger.info("migrating %d symbol-partitioned minute-K dirs to date partition…", len(old_dirs))
-
-    all_frames: list[pl.DataFrame] = []
-    for sym_dir in old_dirs:
-        for pq in sym_dir.glob("*.parquet"):
-            try:
-                df = pl.read_parquet(pq)
-                if "datetime" in df.columns:
-                    df = df.filter(pl.col("datetime").is_not_null())
-                if not df.is_empty():
-                    all_frames.append(df)
-            except Exception:  # noqa: BLE001
-                pass
-
-    if not all_frames:
-        # 数据全部不可用，直接删旧目录
-        for d in old_dirs:
-            d.mkdir(parents=True, exist_ok=True)
-            for f in d.rglob("*"):
-                if f.is_file():
-                    f.unlink()
-            d.rmdir()
-        return
-
-    combined = pl.concat(all_frames, how="diagonal_relaxed")
-    combined = combined.unique(subset=["symbol", "datetime"], keep="last")
-
-    # 按日期写新分区
-    combined = combined.with_columns(pl.col("datetime").dt.date().alias("_trade_date"))
-    for day_df in combined.partition_by("_trade_date"):
-        trade_date = day_df["_trade_date"][0]
-        out = minute_dir / f"date={trade_date}" / "part.parquet"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        day_df = day_df.drop("_trade_date").sort("symbol", "datetime")
-        _atomic_write_parquet(day_df, out)
-
-    # 删旧目录
-    for d in old_dirs:
-        for f in d.rglob("*"):
-            if f.is_file():
-                f.unlink()
-        # 移除空目录
-        try:
-            d.rmdir()
-        except OSError:
-            pass
-
-    logger.info("minute-K migration done: %d rows migrated", combined.height)
+    minute_dir = repo.store.data_dir / minute_table
+    if next(minute_dir.glob("symbol=*/*.parquet"), None) is None:
+        return False
+    with repo._write_lock:
+        sources = sorted(minute_dir.glob("symbol=*/*.parquet"))
+        frames = []
+        for part in sources:
+            df = pl.read_parquet(part, glob=False)
+            if "datetime" not in df.columns:
+                raise ValueError(f"旧分钟分区缺少 datetime: {part.name}")
+            symbol = part.parent.name.removeprefix("symbol=")
+            df = df.with_columns(
+                (pl.col("symbol").fill_null(symbol) if "symbol" in df.columns else pl.lit(symbol)).alias("symbol")
+            )
+            frames.append(df)
+        if not frames:
+            return False
+        # 全部读入且写入成功才删除源文件。中途失败可以安全重试。
+        added = _write_minute_partition(pl.concat(frames, how="diagonal_relaxed"), minute_dir, missing_only=True)
+        for part in sources:
+            part.unlink()
+        for folder in {part.parent for part in sources}:
+            if not any(folder.iterdir()):
+                folder.rmdir()
+        logger.info("minute-K migration done: %d rows added", added)
+        return True
 
 
 def sync_and_persist_minute(
@@ -1591,6 +1625,10 @@ def sync_and_persist_minute(
     target_date: date | None = None,
     *,
     asset_type: AssetType | None = None,
+    repair_date: date | None = None,
+    date_range: tuple[date, date] | None = None,
+    expected_source: MinuteSourceStamp | None = None,
+    on_updated: Callable[[str], None] | None = None,
 ) -> int:
     """同步分钟 K 并存到 Parquet。返回写入行数。
 
@@ -1599,10 +1637,17 @@ def sync_and_persist_minute(
     使用 start_time / end_time 区间拉取, 确保所有标的覆盖同一时间段。
     on_chunk_done(current, total) 每个 chunk 完成后回调。
     force_full_days=True 时强制回溯 days 自然日 (不增量补, 用于个股补齐历史)。
+    repair_date 指定北京时间的单日窗口，只补缺失记录，返回实际新增根数。
+    date_range 按北京时间取指定起止日，过滤越界数据后分批合并。
     未指定资产类型时按维表拆分股票/ETF，分别取数、落盘与刷新视图。
     """
     if not symbols:
         return 0
+    if date_range is not None and repair_date is not None:
+        raise ValueError("指定日期范围与定日补缺须分别执行")
+    source_stamp = minute_source_stamp()
+    if expected_source is not None and source_stamp != expected_source:
+        raise WorkBusyError("分钟数据源配置已变化，请重新补齐")
     if asset_type is None:
         etf_set = repo.get_etf_symbol_set()
         etf_symbols = [symbol for symbol in symbols if symbol in etf_set]
@@ -1615,6 +1660,8 @@ def sync_and_persist_minute(
                         group, repo, capset, days=days, on_chunk_done=on_chunk_done,
                         extend_backward=extend_backward, force_full_days=force_full_days,
                         target_date=target_date, asset_type=asset,
+                        repair_date=repair_date, date_range=date_range,
+                        expected_source=source_stamp, on_updated=on_updated,
                     )
             return written
         asset_type = "stock"
@@ -1622,8 +1669,7 @@ def sync_and_persist_minute(
         raise ValueError("分钟落库同步仅支持股票和 ETF")
 
     minute_table = "kline_etf_minute" if asset_type == "etf" else "kline_minute"
-    source_stamp = preferences.data_source_stamp()
-    minute_provider = _selected_minute_provider_name()
+    minute_provider = source_stamp.provider
     # 自定义源的能力和请求失败时都 fail-closed；共享能力集可能包含第三方源增补。
     _, fallback, resolve_err = _resolve_minute_provider(minute_provider)
     if resolve_err is not None:
@@ -1637,8 +1683,9 @@ def sync_and_persist_minute(
 
     # 迁移:旧版 _normalize_minute 未转换 timestamp→datetime,导致全部 datetime 为 null
     # 检测到后直接清除(这些数据无法使用)
-    if asset_type == "stock":
-        _cleanup_null_datetime_minute(repo)
+    if asset_type == "stock" and date_range is None:
+        if repair_date is None:
+            _cleanup_null_datetime_minute(repo)
         # 迁移:旧版按 symbol= 分区转为 date= 分区
         _migrate_symbol_to_date_partition(repo)
 
@@ -1646,6 +1693,7 @@ def sync_and_persist_minute(
     # 本地时间会让窗口整体错位 (UTC 容器上起点晚于终点, 增量补拉一个请求都发不出)。
     now = cn_now()
 
+    selected_days = (repair_date, repair_date) if repair_date is not None else date_range
     if target_date is not None:
         # 个股详情的“重新获取”必须只补选中的交易日，不能误补当前日期。
         start_time = datetime(
@@ -1656,32 +1704,25 @@ def sync_and_persist_minute(
             target_date.year, target_date.month, target_date.day,
             15, 5, tzinfo=CN_TZ,
         )
-    elif extend_backward:
-        # 向前扩展模式: 从本地最早数据往前补, 叠加已有数据避免缺口。
-        earliest_dt = _earliest_minute_datetime(repo, asset_type)
-        # 按交易日换算自然日 (7/5 系数)。>41 交易日时 +10 天余量覆盖节假日。
-        # (分段由分钟源控制, TickFlow 沿用 segment_trading_days 选项。)
-        calendar_days = int(days * 7 / 5) + (10 if days > 41 else 0)
-        if earliest_dt:
-            end_time = earliest_dt
-            start_time = end_time - timedelta(days=calendar_days)
-        else:
-            # 本地无数据 → 从今天往前拉
-            start_time = now - timedelta(days=calendar_days)
-            end_time = now
+    elif selected_days is not None:
+        start_time, end_time = _minute_date_window(*selected_days, now)
+        if end_time <= start_time:
+            return 0
     else:
-        # 默认增量模式: 首次拉取回溯 N 天, 已有数据则从最新时间增量补到今天
-        # force_full_days=True: 强制回溯 days 自然日 (个股补齐历史, 不增量)
-        last_dt = _latest_minute_datetime(repo, asset_type)
-        if force_full_days:
-            # 按交易日换算自然日 (7/5 系数), 确保覆盖足够交易日
-            calendar_days = int(days * 7 / 5) + 5
-            start_time = now - timedelta(days=calendar_days)
-        elif last_dt:
-            start_time = last_dt
-        else:
-            start_time = now - timedelta(days=days)
         end_time = now
+        calendar_days = days
+        last_dt = None
+        if extend_backward:
+            end_time = _earliest_minute_datetime(repo, asset_type) or now
+            calendar_days = int(days * 7 / 5) + (10 if days > 41 else 0)
+        elif force_full_days:
+            calendar_days = int(days * 7 / 5) + 5
+        else:
+            last_dt = _latest_minute_datetime(repo, asset_type)
+        # 只有追尾增量沿用精确分钟。历史首日从开盘前取，避免继承点击时刻。
+        start_time = last_dt or datetime.combine(
+            end_time.date() - timedelta(days=calendar_days), clock_time(9, 25), CN_TZ,
+        )
 
     limit = resolve_limit(
         capset,
@@ -1694,15 +1735,40 @@ def sync_and_persist_minute(
     # 原生流式源每帧立即写盘, 核心不再积累全量;旧源仍保留 get_minute 返回契约。
     # 全量攒内存曾导致 1 年全市场分钟 K OOM 卡死 (3 亿行 / 数十 GB)。
     minute_dir = repo.store.data_dir / minute_table
-    written_box = [0]  # list 闭包, 绕过 Python 闭包外层赋值
+    raw_basis = minute_adjust.minute_basis_is_raw(repo.store.data_dir)
+    written = 0
+    range_write_started = False
+
+    def check_write_context() -> None:
+        if raw_basis != minute_adjust.minute_basis_is_raw(repo.store.data_dir):
+            raise WorkBusyError("分钟价格基准已变化，请重新补齐")
+        if source_stamp != minute_source_stamp():
+            raise WorkBusyError("分钟数据源配置已变化，请重新补齐")
 
     def _persist(seg_df: pl.DataFrame) -> None:
-        if source_stamp != preferences.data_source_stamp():
-            raise WorkBusyError("分钟数据源配置已变化，请重新补齐")
+        nonlocal written, range_write_started
+        if date_range is not None:
+            seg_df = _valid_reload_minutes(seg_df, symbols, start_time, end_time)
+            if seg_df.is_empty():
+                return
+            if not range_write_started:
+                check_write_context()
+                range_write_started = True
+                # 新建日期分区前迁移旧布局，保留旧分区中未重拉的记录。
+                _migrate_symbol_to_date_partition(repo, minute_table)
+        elif repair_date is not None:
+            seg_df = seg_df.filter(
+                pl.col("symbol").is_in(symbols)
+                & pl.col("datetime").is_between(start_time.replace(tzinfo=None), end_time.replace(tzinfo=None))
+            )
         # 单股自动补齐可能与另一个补齐请求同时写同一日期分区。Windows 不允许
         # 替换仍被另一写入占用的临时文件,因此读-改-写必须复用仓库写锁。
         with repo._write_lock:
-            written_box[0] += _write_minute_partition(seg_df, minute_dir)
+            check_write_context()
+            if repair_date is not None:
+                written += _write_minute_partition(seg_df, minute_dir, missing_only=True)
+            else:
+                written += _write_minute_partition(seg_df, minute_dir)
 
     segment_days = preferences.get_minute_sync_segment_days()
     try:
@@ -1713,17 +1779,169 @@ def sync_and_persist_minute(
             segment_trading_days=segment_days,
             on_segment=_persist,
             asset_type=asset_type,
-            raw_basis=minute_adjust.minute_basis_is_raw(repo.store.data_dir),
+            raw_basis=raw_basis,
         )
     finally:
         # 后续批次失败时，先前已落盘的股票/ETF 分区仍需可查询。
-        if written_box[0]:
-            d = repo.store.data_dir.as_posix()
-            repo.refresh_view(minute_table, f"{d}/{minute_table}/**/*.parquet")
+        if written or range_write_started:
+            d = repo.store.data_dir
+            repo.refresh_view(minute_table, parquet_glob(d / minute_table))
+            if on_updated is not None:
+                on_updated("minute")
 
-    if written_box[0] == 0:
-        return 0
-    written = written_box[0]
-
-    logger.info("minute K synced: %d rows (%d symbols)", written, len(symbols))
+    if written:
+        logger.info("minute K synced: %d rows (%d symbols)", written, len(symbols))
     return written
+
+
+def _minute_date_window(start_day: date, end_day: date, now: datetime) -> tuple[datetime, datetime]:
+    start = datetime.combine(start_day, clock_time(9, 25), CN_TZ)
+    end = min(datetime.combine(end_day, clock_time(15, 5), CN_TZ), now)
+    return start, end
+
+
+def _valid_reload_minutes(
+    frame: pl.DataFrame, symbols: list[str], start: datetime, end: datetime,
+) -> pl.DataFrame:
+    if frame.is_empty():
+        return frame
+    required = set(CANONICAL_MINUTE_COLS) - {"amount"}
+    if required - set(frame.columns):
+        raise ProviderRequestError("分钟数据源缺少必要行情字段")
+    timestamp = pl.col("datetime")
+    time = timestamp.dt.time()
+    return frame.filter(
+        pl.col("symbol").is_in(symbols)
+        & timestamp.is_between(start.replace(tzinfo=None), end.replace(tzinfo=None))
+        & (timestamp == timestamp.dt.truncate("1m"))
+        & (time.is_between(pl.time(9, 25), pl.time(11, 30)) | time.is_between(pl.time(13), pl.time(15)))
+        & pl.all_horizontal(pl.col(c).is_finite() & (pl.col(c) > 0) for c in ("open", "high", "low", "close"))
+        & (pl.col("high") >= pl.max_horizontal("open", "close", "low"))
+        & (pl.col("low") <= pl.min_horizontal("open", "close"))
+        & pl.col("volume").is_finite()
+        & (pl.col("volume") >= 0)
+    ).select(
+        *(column for column in CANONICAL_MINUTE_COLS if column in frame.columns and column != "amount"),
+        pl.when(pl.col("amount").is_finite() & (pl.col("amount") >= 0)).then(pl.col("amount")).alias("amount")
+        if "amount" in frame.columns else pl.lit(None, dtype=pl.Float64).alias("amount"),
+    )
+
+
+def _merge_reloaded_minute_day(existing: pl.DataFrame, incoming: pl.DataFrame) -> tuple[pl.DataFrame, int, int]:
+    """只更新源返回且确有变化的分钟，保留缺省成交额和已有扩展列。"""
+    if incoming.is_empty():
+        return existing, 0, 0
+    keys = ["symbol", "datetime"]
+    incoming = incoming.unique(subset=keys, keep="last")
+    if existing.is_empty():
+        return incoming, incoming.height, 0
+
+    existing = existing.with_columns(pl.col("datetime").cast(pl.Datetime("us")))
+    values = [column for column in incoming.columns if column not in keys]
+    original = existing.join(incoming.select(keys), on=keys, how="semi").unique(subset=keys, keep="last")
+    previous = original.select(
+        *keys,
+        pl.lit(True).alias("_found"),
+        *(
+            (pl.col(column) if column in original.columns else pl.lit(None)).alias(f"_previous_{column}")
+            for column in values
+        ),
+        *(column for column in original.columns if column not in incoming.columns),
+    )
+    compared = incoming.join(previous, on=keys, how="left").with_columns(
+        pl.coalesce("amount", "_previous_amount").alias("amount")
+    )
+    changed = compared.filter(
+        pl.col("_found").is_null()
+        | pl.any_horizontal(pl.col(column).ne_missing(pl.col(f"_previous_{column}")) for column in values)
+    )
+    if changed.is_empty():
+        return existing, 0, 0
+    added = changed["_found"].null_count()
+    updates = changed.drop("_found", *(f"_previous_{column}" for column in values))
+    merged = pl.concat([existing.join(updates.select(keys), on=keys, how="anti"), updates], how="diagonal_relaxed")
+    return merged, added, updates.height - added
+
+
+def reload_minute_day(
+    repo: KlineRepository, capset: CapabilitySet, day: date, groups: dict[AssetType, list[str]], *,
+    on_chunk_done: Callable[[int, int, str], None], before_write: Callable[[], None],
+    on_updated: Callable[[str], None] | None = None,
+) -> dict[str, int]:
+    """在一次任务内获取指定交易日，完整接收响应后按标的及分钟合并。"""
+    from app.services.minute_gaps import estimate_missing_bars
+
+    source = minute_source_stamp()
+    _, tickflow, error = _resolve_minute_provider(source.provider)
+    if error is not None or (tickflow and not capset.has(Cap.KLINE_MINUTE_BATCH)):
+        raise ProviderRequestError("当前分钟数据源不可用，请检查数据源配置")
+    data_dir = repo.store.data_dir
+    raw_basis = minute_adjust.minute_basis_is_raw(data_dir)
+    now = cn_now()
+    start, end = _minute_date_window(day, day, now)
+    limit = resolve_limit(capset, Cap.KLINE_MINUTE_BATCH, default_batch=100, default_rpm=30,
+                          default_rpm_when_unset=False)
+    frames_by_table: dict[str, tuple[list[str], pl.DataFrame]] = {}
+
+    for index, (asset_type, symbols) in enumerate(groups.items()):
+        table = "kline_etf_minute" if asset_type == "etf" else "kline_minute"
+        frames: list[pl.DataFrame] = []
+
+        def collect(frame: pl.DataFrame, *, selected=symbols, collected=frames) -> None:
+            valid = _valid_reload_minutes(frame, selected, start, end)
+            if not valid.is_empty():
+                collected.append(valid)
+
+        def progress(done: int, total: int, _label: str, *, group_index=index) -> None:
+            percent = int((group_index + min(done / max(total, 1), 1)) / len(groups) * 100)
+            on_chunk_done(percent, 100, day.isoformat())
+
+        if end > start:
+            sync_minute_batch(
+                symbols, start_time=start, end_time=end, batch_size=limit.batch, rpm=limit.rpm,
+                on_chunk_done=progress, on_segment=collect, asset_type=asset_type, raw_basis=raw_basis,
+            )
+        incoming = pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
+        frames_by_table[table] = symbols, incoming
+
+    added = updated = received = missing = 0
+    touched_tables: set[str] = set()
+
+    def check_context() -> None:
+        if source != minute_source_stamp() or raw_basis != minute_adjust.minute_basis_is_raw(data_dir):
+            raise WorkBusyError("分钟数据源或价格基准已变化，请重新拉取")
+
+    try:
+        for table, (_, incoming) in frames_by_table.items():
+            # 新建日期分区前接入原有迁移，否则直读日期分区会遮住旧分区同日数据。
+            if not incoming.is_empty() and next((data_dir / table).glob("symbol=*/*.parquet"), None) is not None:
+                before_write()
+                check_context()
+                if _migrate_symbol_to_date_partition(repo, table):
+                    touched_tables.add(table)
+        with repo._write_lock:
+            before_write()
+            check_context()
+            for table, (symbols, incoming) in frames_by_table.items():
+                path = data_dir / table / f"date={day}" / "part.parquet"
+                existing = pl.read_parquet(path, glob=False) if path.exists() else pl.DataFrame()
+                merged, inserted, replaced = _merge_reloaded_minute_day(existing, incoming)
+                if inserted or replaced:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    _atomic_write_parquet(merged.sort(["symbol", "datetime"]), path)
+                    touched_tables.add(table)
+                added += inserted
+                updated += replaced
+                if not incoming.is_empty():
+                    received += incoming.n_unique(subset=["symbol", "datetime"])
+                missing += estimate_missing_bars(merged, day, symbols, now)
+    finally:
+        for table in sorted(touched_tables):
+            repo.refresh_view(table, parquet_glob(data_dir / table))
+        if touched_tables and on_updated is not None:
+            on_updated("minute")
+
+    return {
+        "minute_rows": added + updated, "minute_added": added, "minute_updated": updated,
+        "minute_received": received, "minute_missing": missing,
+    }

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import polars as pl
 
-from app.parquet import scan_enriched_parquet
+from app.parquet import parquet_glob, scan_enriched_parquet
 from app.services.shared_work import WorkBusyError
 from app.tickflow.repository import KlineRepository
 
@@ -196,6 +196,32 @@ def _singleflight_history_load(fn):
 _PRIOR_PARTITION_SCAN = 10
 
 
+def _join_instruments(df: pl.DataFrame, instruments: pl.DataFrame) -> pl.DataFrame:
+    if instruments.is_empty():
+        return df
+    if "name" not in df.columns:
+        columns = [c for c in ["symbol", "name", "total_shares", "float_shares"] if c in instruments.columns]
+        return df.join(instruments.select(columns), on="symbol", how="left")
+    if "name" not in instruments.columns:
+        return df
+    missing = pl.col("name").is_null() | (pl.col("name").cast(pl.Utf8).str.strip_chars() == "")
+    if not df.select(missing.any()).item():
+        return df
+    # 实时/历史缓存可能已有 name 列却只有部分名称，按行补齐且保持缓存本身不变。
+    return (
+        df.join(
+            instruments.select("symbol", pl.col("name").alias("_instrument_name")),
+            on="symbol", how="left", maintain_order="left",
+        )
+        .with_columns(
+            pl.when(missing).then(
+                pl.col("_instrument_name").cast(pl.Utf8).str.strip_chars().replace("", None)
+            ).otherwise(pl.col("name")).alias("name")
+        )
+        .drop("_instrument_name")
+    )
+
+
 @dataclass
 class ScreenerResult:
     as_of: date
@@ -280,14 +306,7 @@ class ScreenerService:
         # 优先使用 repo 最新日缓存
         cache, cache_date = self.repo.get_enriched_latest_asset(self.asset_type)
         if cache is not None and not cache.is_empty() and cache_date == target_date:
-            df = cache
-            # JOIN instruments
-            df_i = self.repo.get_instruments_asset(self.asset_type)
-            if not df_i.is_empty():
-                inst_cols = [c for c in ["symbol", "name", "total_shares", "float_shares"] if c in df_i.columns]
-                if "name" not in df.columns:
-                    df = df.join(df_i.select(inst_cols), on="symbol", how="left")
-            return df
+            return _join_instruments(cache, self.repo.get_instruments_asset(self.asset_type))
 
         # 尝试从 repo 级预计算历史缓存中提取目标日期 (仅 stock: 该缓存为股票专用)
         if self.asset_type == "stock":
@@ -296,13 +315,7 @@ class ScreenerService:
                 df = cached_hist.filter(pl.col("date") == target_date)
                 if not df.is_empty():
                     logger.debug("_load_enriched_for_date: repo history cache for %s", target_date)
-                    # JOIN instruments
-                    df_i = self.repo.get_instruments_asset(self.asset_type)
-                    if not df_i.is_empty():
-                        inst_cols = [c for c in ["symbol", "name", "total_shares", "float_shares"] if c in df_i.columns]
-                        if "name" not in df.columns:
-                            df = df.join(df_i.select(inst_cols), on="symbol", how="left")
-                    return df
+                    return _join_instruments(df, self.repo.get_instruments_asset(self.asset_type))
 
         # 历史日期: 从 parquet 读取 14 列, 即时计算指标 (慢路径)
         enriched_dir = self.repo.store.data_dir / self._enriched_dirname
@@ -313,7 +326,9 @@ class ScreenerService:
             return pl.DataFrame()
 
         try:
-            df = pl.read_parquet(target_parquet)
+            # glob=False: 目标分区是具体文件, 不让 Polars 把路径当 glob 展开,
+            # 否则路径里的 "[" 等字符会改变匹配范围。
+            df = pl.read_parquet(target_parquet, glob=False)
             if "date" not in df.columns:
                 df = df.with_columns(pl.lit(target_date).cast(pl.Date).alias("date"))
         except Exception as e:  # noqa: BLE001
@@ -346,7 +361,7 @@ class ScreenerService:
             if not target_parquet.exists():
                 continue
             try:
-                lf = pl.scan_parquet(target_parquet)
+                lf = pl.scan_parquet(target_parquet, glob=False)
                 cols = lf.collect_schema().names()
             except Exception as e:  # noqa: BLE001
                 logger.warning("load_prior_consecutive scan failed for %s: %s", candidate, e)
@@ -412,7 +427,7 @@ class ScreenerService:
 
         try:
             lf = (
-                scan_enriched_parquet(str(enriched_dir / "**" / "*.parquet"))
+                scan_enriched_parquet(parquet_glob(enriched_dir))
                 .filter(
                     (pl.col("date") >= start)
                     & (pl.col("date") <= target_date)
@@ -555,8 +570,9 @@ class ScreenerService:
                 cursor += timedelta(days=1)
             if not paths:
                 # 按 date= 目录逐个探测是性能优化 (避免几千个分区元数据全量枚举)。
-                # 探测为空 (目录尚未落地/命名变体/测试替身) 时回退 glob, 保持既有行为。
-                paths = [str(enriched_dir / "**" / "*.parquet")]
+                # 探测为空 (目录尚未落地/命名变体/测试替身) 时回退 glob, 保持既有行为;
+                # parquet_glob 负责 Windows 上大小写/Unicode 目录名的转义。
+                paths = [parquet_glob(enriched_dir)]
             lf = scan_enriched_parquet(paths)
             available = [c for c in read_cols if c in lf.collect_schema().names()]
             history_lf = lf.select(available)

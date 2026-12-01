@@ -842,9 +842,10 @@ def test_loader_manifest_parses_and_entry_importable():
     assert manifest["name"] == "tdxquant"
     assert manifest["display_name"] == "TdxQuant (TdxAiData)"
     assert set(manifest["datasets"]) == {"realtime", "depth5", "daily", "adj_factor", "minute", "full_minute"}
-    # 计费标识与 Key/积分管理页 (设置页积分角标 + 商城入口的契约来源)
+    # 计费标识与注册入口由插件清单声明。
     assert manifest["billing"] == "points"
-    assert manifest["key_manage_url"].startswith("https://vip.tdx.com.cn/")
+    assert "key_manage_url" not in manifest
+    assert manifest["register_url"].startswith("https://agent.tdx.com.cn/tdx-mcp/register.html?")
     # 计费提示与使用要点 (设置页警示框 + 详情列表的契约来源)
     assert "积分" in manifest["billing_note"] and "间隔" in manifest["billing_note"]
     assert len(manifest["usage_notes"]) >= 4
@@ -867,3 +868,17 @@ def test_close_resets_client():
     p = _provider(fake)
     p.close()
     assert p._client is None
+
+
+def test_get_realtime_indices_reverses_shanghai_alias():
+    """请求 000001.SH 时向 TDX 发送 999999.SH, 返回记录必须逆映射回 000001.SH。"""
+    fake = _FakeClient()
+    fake.snapshot_results.append({
+        "999999.SH": _snap_row(Now="3250.50", LastClose="3230.00", Open="3240.00", Max="3260.00", Min="3235.00"),
+    })
+    p = _provider(fake)
+    records = p.get_realtime_indices(["000001.SH"])
+    assert fake.snapshot_calls == [["999999.SH"]]
+    assert records is not None and len(records) == 1
+    assert records[0]["symbol"] == "000001.SH"
+    assert records[0]["last_price"] == 3250.5

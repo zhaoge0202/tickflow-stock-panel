@@ -1,5 +1,5 @@
 import { isCryptoAssetType, type MinuteKlineRow, type PriceLimitInfo } from '@/lib/api'
-import { roundPriceToTick } from '@/lib/format'
+import { pricePrecision, roundPriceToTick } from '@/lib/format'
 
 export type DailySummary = { date: string; open: number | null; high: number; low: number; close: number }
 
@@ -89,10 +89,10 @@ export function intradayAxisTimes(assetType: string | null | undefined, rows: Mi
   return rows.map(row => formatMinuteTime(row.datetime))
 }
 
-/** 价格显示小数位: A 股/ETF/指数按分 (2 位); crypto 无 0.01 最小变动单位,
- *  低价币按量级补位, 避免 toFixed(2) 把价格抹成 0.00 / Y 轴标签重复。 */
+/** 价格显示小数位: A 股按分 (2 位), ETF 按厘 (3 位, 与 pricePrecision 同口径);
+ *  crypto 无 0.01 最小变动单位, 低价币按量级补位, 避免 toFixed(2) 把价格抹成 0.00 / Y 轴标签重复。 */
 export function intradayPriceDigits(assetType: string | null | undefined, prices: (number | null | undefined)[]): number {
-  if (!isCryptoAssetType(assetType)) return 2
+  if (!isCryptoAssetType(assetType)) return pricePrecision(assetType)
   let max = 0
   for (const price of prices) {
     if (typeof price === 'number' && Number.isFinite(price)) max = Math.max(max, Math.abs(price))

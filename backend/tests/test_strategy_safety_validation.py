@@ -140,7 +140,7 @@ def test_legitimate_code_still_passes(code):
 def test_existing_strategies_in_repo_all_pass():
     """仓库内全部现有策略文件必须仍通过加固后的校验 (兼容性回归)。
 
-    ⚠️ 本仓适配: 引擎加载层 (StrategyEngine._load_file) 会用
+    ⚠️ 本仓适配: 引擎加载层 (StrategyEngine._validate_file) 会用
     ``path.parent.glob("_*.py")`` 把同目录 ``_*.py`` 辅助模块作为
     ``extra_allowed_import_modules`` 放行 (本仓 data/strategies/custom 下有
     ``_market_regime`` / ``_auction_result_fields`` 两个辅助模块); 本用例按
@@ -148,6 +148,8 @@ def test_existing_strategies_in_repo_all_pass():
     data/ 目录 (本用例跳过), 该差异只在本地存在数据目录时显现。
     """
     from pathlib import Path
+
+    from app.strategy.engine import StrategyEngine
 
     backend_dir = Path(__file__).resolve().parents[1]
     project_root = backend_dir.parent
@@ -159,18 +161,13 @@ def test_existing_strategies_in_repo_all_pass():
     for root in roots:
         if root.exists():
             files.extend(sorted(root.rglob("*.py")))
-    files = [f for f in files if f.name != "__init__.py"]
+    files = [f for f in files if not f.name.startswith("_")]
     if not files:
         pytest.skip("no strategy files present")
 
     for path in files:
-        deps = frozenset(
-            candidate.stem for candidate in path.parent.glob("_*.py") if candidate != path
-        )
-        AIStrategyGenerator._validate_safety(
-            path.read_text(encoding="utf-8"),
-            extra_allowed_import_modules=deps,
-        )
+        StrategyEngine._validate_file(path)
+
 
 # ================================================================
 # 纵深防御: 引擎加载层必须同样拦截 (文件被直接投放磁盘的场景)
@@ -203,6 +200,31 @@ def test_engine_load_file_rejects_bypass_payload(tmp_path):
         StrategyEngine._load_file(path)
 
     assert not (tmp_path / "TICK_RCE_PROOF.txt").exists()
+
+
+def test_strategy_validation_accepts_a_safe_local_dependency(tmp_path):
+    from app.strategy.engine import StrategyEngine
+
+    helper = tmp_path / "_helpers.py"
+    helper.write_text("def enabled():\n    return True\n", encoding="utf-8")
+    main = tmp_path / "custom_dep.py"
+    main.write_text(
+        '"""依赖文件策略"""\n'
+        "import polars as pl\n"
+        "from _helpers import enabled\n\n"
+        "def filter(df: pl.DataFrame, params: dict) -> pl.Expr:\n"
+        "    return pl.lit(enabled())\n\n"
+        'META = {"id": "custom_dep", "name": "dep", "description": "dep",\n'
+        '        "scoring": {}}\n',
+        encoding="utf-8",
+    )
+
+    assert StrategyEngine._validate_file(main)[1] == frozenset({"_helpers"})
+    assert StrategyEngine._load_file(main).meta["id"] == "custom_dep"
+
+    helper.write_text("def enabled(\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="策略语法错误"):
+        StrategyEngine._validate_file(main)
 
 
 def test_engine_load_file_rejects_dependency_using_vars(tmp_path):
