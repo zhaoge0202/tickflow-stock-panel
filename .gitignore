@@ -67,6 +67,7 @@ backend/user_prompts/
 # ===== AI IDE =====
 .trae/
 .zcode/
+.workbuddy/
 
 # ===== TypeScript build cache =====
 frontend/tsconfig*.tsbuildinfo
@@ -119,3 +120,11 @@ docs/windows-server-ops.md
 
 # 协议变更工作文档 (含贡献者个人信息, 自述不入库 — CONTRIBUTING §8/§14.4)
 relicensing/
+
+# ===== 本地交付、研究与截图（保留但不入库） =====
+/deliverables/
+/extensions/market-profile/analysis/
+/extensions/market-profile/screenshot-*.png
+
+# ===== Mock 测试临时落盘（防止再次污染工作区） =====
+/backend/MagicMock/
