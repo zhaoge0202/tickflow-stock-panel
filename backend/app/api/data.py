@@ -158,7 +158,7 @@ _TABLE_TTLS = {
     for name in (
         "daily", "enriched", "index_daily", "index_enriched", "index_instruments",
         "etf_daily", "etf_enriched", "etf_instruments", "minute", "adj_factor",
-        "instruments", "financials",
+        "instruments", "financials", "auction_snapshot",
     )
 }
 _status_cache = DataStatusCache({**_TABLE_TTLS, "storage": 60.0, "last_runs": float("inf")})
@@ -281,6 +281,71 @@ def _safe_aggregate_enriched(repo) -> dict | None:
         "latest_date": dates[-1],
         "symbols_covered": symbols,
         "trading_days": len(dates),
+    }
+
+
+_AUCTION_FIELDS = (
+    "auction_result_price",
+    "auction_tick_seconds",
+    "auction_trade_pressure_score",
+)
+
+
+def _safe_aggregate_auction_snapshot(repo) -> dict | None:
+    """竞价快照客观状态灯 — 只读分区目录名与最新分区 schema，毫秒级。
+
+    不复读秒级明细、不触发任何拉取或推送；仅回答「本地有哪些竞价数据」。
+    字段来自 eltdx 0x056A 竞价过程回填，落在 kline_daily_enriched 宽表。
+    """
+    enriched_dir = repo.store.data_dir / "kline_daily_enriched"
+    if not enriched_dir.exists():
+        return None
+    dates: list[str] = []
+    for d in enriched_dir.iterdir():
+        if d.is_dir() and d.name.startswith("date="):
+            dates.append(d.name[5:])
+    if not dates:
+        return None
+    dates.sort()
+
+    latest = dates[-1]
+    part = enriched_dir / f"date={latest}" / "part.parquet"
+    fields: list[str] = []
+    populated = 0
+    if part.exists():
+        try:
+            schema = pl.read_parquet_schema(part)
+            fields = [f for f in _AUCTION_FIELDS if f in schema]
+            if fields:
+                df = pl.read_parquet(part, columns=fields)
+                populated = df.filter(pl.col(fields[0]).is_not_null()).height
+        except Exception as e:  # noqa: BLE001
+            logger.debug("auction snapshot aggregate failed: %s", e)
+
+    # 竞价字段是后期回填的，最早分区不带该字段；正序只读 schema 找真实起点。
+    # 找到第一个命中即停，最坏扫描全部分区的 parquet 元数据（不读数据）。
+    auction_earliest: str | None = None
+    if fields:
+        for d_str in dates:
+            candidate = enriched_dir / f"date={d_str}" / "part.parquet"
+            if not candidate.exists():
+                continue
+            try:
+                if _AUCTION_FIELDS[1] in pl.read_parquet_schema(candidate):
+                    auction_earliest = d_str
+                    break
+            except Exception as e:  # noqa: BLE001
+                logger.debug("auction earliest probe failed: %s", e)
+                continue
+
+    return {
+        "available": bool(fields),
+        "fields": fields,
+        "latest_date": latest,
+        "earliest_date": auction_earliest,
+        "partition_days": len(dates),
+        "latest_populated": populated,
+        "source": "eltdx_0x056a",
     }
 
 
@@ -686,6 +751,7 @@ async def status(request: Request) -> dict:
         "adj_factor": _safe_aggregate_adj_factor,
         "instruments": _safe_aggregate_instruments,
         "financials": _safe_aggregate_financials,
+        "auction_snapshot": _safe_aggregate_auction_snapshot,
     }
     loaders = {name: lambda fetch=fetch: fetch(repo) for name, fetch in aggregates.items()}
     loaders["storage"] = lambda: _compute_storage(repo.store.data_dir)
