@@ -53,6 +53,11 @@ const CSS = {
     padding: '8px 12px', marginBottom: 12, borderRadius: 10, fontSize: 12,
     background: 'rgba(245,158,11,0.13)', border: '1px solid rgba(245,158,11,0.35)',
   },
+  explanation: {
+    padding: '14px 16px', marginBottom: 14, borderRadius: 12,
+    border: '1px solid rgba(127,127,127,0.25)', background: 'rgba(127,127,127,0.05)',
+    overflowWrap: 'anywhere',
+  },
   panel: {
     border: '1px solid rgba(127,127,127,0.22)', borderRadius: 12,
     overflowX: 'auto', overflowY: 'hidden',
@@ -162,6 +167,110 @@ function normalizeSymbol(raw) {
   return String(raw || '').trim().toUpperCase()
 }
 
+function profileUnit(data) {
+  const source = data.data_source || ''
+  if (['index_1m', 'index_30m', 'index_live_1m'].includes(source)) return '点'
+  return ['kline_minute', 'kline_etf_minute', 'stock_live_1m', 'etf_live_1m'].includes(source) ? '元' : ''
+}
+
+function sameProfileBasis(a, b) {
+  return Boolean(a && b && ['symbol', 'date', 'segment_minutes', 'step', 'bar_minutes', 'data_source']
+    .every(key => a[key] === b[key]))
+}
+
+const validPrice = value => typeof value === 'number' && Number.isFinite(value) && value > 0
+const validProfilePrices = data => Boolean(data && ['close', 'poc', 'val', 'vah'].every(key => validPrice(data[key]))
+  && data.val <= data.poc && data.poc <= data.vah)
+
+// 只翻译当前快照和可比的上一份快照，不把分布形态变成未经验证的涨跌预测。
+export function buildExplanation(data, previous = null, refreshFailed = false) {
+  const live = data.live || {}
+  const replay = live.phase === 'replay'
+  const historical = Boolean(data.date && live.now && data.date < live.now.slice(0, 10))
+  const ended = !replay && (historical || ['closed', 'weekend'].includes(live.phase))
+  const open = ['morning', 'afternoon'].includes(live.phase)
+  const title = replay ? '回放白话讲解' : historical ? '历史白话复盘'
+    : ended ? '收盘白话复盘' : live.phase === 'lunch_break' ? '午间白话小结' : '实时白话讲解'
+  const result = { title, summary: '', details: [], change: '暂无可比的上一份快照，从本页开始记录变化。', watch: [], warning: '',
+    caution: '这是按 TPO 快照生成的规则讲解，不是 AI 预测。单次越线不代表站稳，也不能据此确定下一步涨跌。' }
+  if (!validProfilePrices(data)) {
+    return { ...result, summary: '缺少有效价格或主要活动区边界，暂不解读。', warning: '关键数值缺失或无效。' }
+  }
+  const unit = profileUnit(data)
+  const digits = unit === '点' ? 2 : data.close < 10 ? 3 : 2
+  const price = value => `${num(value, digits)}${unit ? ` ${unit}` : ''}`
+  const range = `${price(data.val)}～${price(data.vah)}`
+  const position = data.close > data.vah ? '今日主要活动区上方'
+    : data.close < data.val ? '今日主要活动区下方' : '今日主要活动区内'
+  const prior = data.previous
+  const hasPrior = Boolean(prior && prior.date < data.date && validPrice(prior.poc)
+    && validPrice(prior.val) && validPrice(prior.vah) && prior.val <= prior.poc && prior.poc <= prior.vah)
+  const migration = hasPrior ? data.poc - prior.poc : null
+  result.summary = `${hasPrior ? `密集价位较 ${prior.date} ${migration > 0 ? '上移' : migration < 0 ? '下移' : '持平'}，` : ''}价格位于${position}。`
+  result.details.push({ label: '现在在哪', text: `${replay ? '回放价格' : '快照价格'} ${price(data.close)}；今天主要活动区为 ${range}（VAL～VAH）。` })
+  result.details.push({ label: '密集价位', text: `${price(data.poc)}（POC），是被最多时段覆盖的价格档之一；价格${data.close > data.poc ? '在它上方' : data.close < data.poc ? '在它下方' : '与它相同'}${data.close === data.poc ? '' : `，相差 ${price(Math.abs(data.close - data.poc))}`}。` })
+  result.details.push({ label: '与前日对照', text: hasPrior
+    ? `对比上一可用日 ${prior.date}：当时主要活动区为 ${price(prior.val)}～${price(prior.vah)}；当前价格${data.close < prior.val ? '低于当时下沿' : data.close > prior.vah ? '高于当时上沿' : '在当时区间内'}。密集价位${migration > 0 ? '上移' : migration < 0 ? '下移' : '持平'}${migration ? ` ${price(Math.abs(migration))}` : ''}，这不是当日涨跌幅。`
+    : '缺少上一交易日的可用轮廓，暂不比较前日重心；不据此补出方向。' })
+
+  const asOf = typeof live.as_of === 'string' ? live.as_of : ''
+  const hasTime = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(asOf) && asOf.slice(0, 10) === data.date
+  const barMinutes = validPrice(data.bar_minutes) ? data.bar_minutes : data.data_source === 'index_30m' ? 30 : 1
+  const endMinute = Number(asOf.slice(11, 13)) * 60 + Number(asOf.slice(14, 16))
+  const hasCount = validPrice(data.bars) && validPrice(data.bars_expected)
+  // 本地30分钟指数按周期结束时刻标记，缺最后一段不能因根数碰巧达标而当成收盘。
+  const lastMinute = data.data_source === 'index_30m' ? 900 : 899
+  const morningLastMinute = data.data_source === 'index_30m' ? 690 : 689
+  if (refreshFailed) result.warning = `本次刷新失败，保留上次数据（${asOf || '时间未知'}），不能当作当前行情。`
+  else if (['failed', 'unsupported'].includes(data.refresh?.status)) result.warning = `实时分钟不可用，当前显示本地数据（${asOf || '时间未知'}）。`
+  else if (!hasTime || !live.now || !['morning', 'afternoon', 'lunch_break', 'closed', 'weekend', 'pre_open', 'replay'].includes(live.phase)) result.warning = '数据时段或日期归属不明确。'
+  else if (live.phase === 'pre_open') result.warning = '尚未开盘，已有数据不能作为连续竞价中的当前状态。'
+  else if (!replay && !historical && (!Number.isFinite(live.stale_seconds) || live.stale_seconds < -Math.max(90, barMinutes * 60 + 30))) result.warning = '数据时间无法核实或明显超前，请先检查数据源时间。'
+  else if (open && !historical && live.stale_seconds > Math.max(120, barMinutes * 60 + 60)) result.warning = `数据滞后，当前仅截至 ${asOf}；时段进度按时钟推进，不代表已收到最新分钟。`
+  else if (ended && (!hasCount || data.bars < data.bars_expected || endMinute < lastMinute)) result.warning = `收盘数据不完整：目前收到 ${data.bars ?? '未知'}/${data.bars_expected ?? '未知'} 根，截至 ${asOf}，不能当作全天结果。`
+  else if (live.phase === 'lunch_break' && (!hasCount || data.bars < Math.ceil(120 / barMinutes) || endMinute < morningLastMinute)) result.warning = `午休中，但上午数据尚未收齐，目前仅截至 ${asOf}。`
+
+  if (result.warning) {
+    result.summary = '当前仅可查看已有快照，暂不判断当前状态。'
+    result.change = '数据状态未满足比较条件，暂停本轮变化解读。'
+    return result
+  }
+  result.details.push({ label: '数据说明', text: `${replay ? `回放到 ${live.replay_at || '所选时刻'}；实际` : ''}数据截至 ${asOf}，收到 ${data.bars} 根 ${barMinutes} 分钟 K。${ended ? '已收盘，收盘后的自然时间差不表示断流；根数达标不等于逐分钟完整性审计。' : live.phase === 'lunch_break' ? '午休期间不产生连续竞价分钟，13:00 后继续观察。' : '分钟 K 可能以该分钟的结束时刻标记，轮廓尚未定型。'}` })
+  if (replay || historical) {
+    result.change = '这是所选时刻的复盘，不与当前行情比较，也不推断之后已经发生的走势。'
+    return result
+  }
+  const comparable = sameProfileBasis(data, previous) && validProfilePrices(previous)
+    && previous.live?.phase !== 'replay' && !['failed', 'unsupported'].includes(previous.refresh?.status)
+    && typeof previous.live?.as_of === 'string' && previous.live.as_of.slice(0, 10) === data.date
+  if (comparable) {
+    if (asOf < previous.live.as_of) {
+      result.change = '数据时间回退，本轮不与上一份快照比较。'
+    } else {
+      const unchanged = ['close', 'poc', 'val', 'vah'].every(key => data[key] === previous[key])
+      const sameTime = asOf === previous.live.as_of
+      if (sameTime && unchanged) result.change = `数据时间仍为 ${asOf.slice(11)}，没有新增分钟，关键位置也未变。`
+      else {
+        const delta = data.close - previous.close
+        const changes = [`${sameTime ? '同一分钟更新' : '较上一份有效快照'}（${previous.live.as_of.slice(11)} → ${asOf.slice(11)}）：价格${delta > 0 ? '回升' : delta < 0 ? '回落' : '未变'}${delta ? ` ${price(Math.abs(delta))}` : ''}`]
+        for (const [key, label] of [['poc', '密集价位'], ['vah', '主要活动区上沿'], ['val', '主要活动区下沿']]) {
+          const move = data[key] - previous[key]
+          if (move) changes.push(`${label}${move > 0 ? '上移' : '下移'} ${price(Math.abs(move))}`)
+        }
+        if (previous.close < previous.poc && data.close > data.poc) changes.push('本次回到密集价位上方，但单次越线不代表站稳')
+        if (previous.close > previous.poc && data.close < data.poc) changes.push('本次回到密集价位下方，但单次越线不等于后续持续走弱')
+        result.change = `${changes.join('；')}。`
+      }
+    }
+  }
+  result.watch = [
+    `${ended ? '下一交易时段' : '后续'}若持续在 ${price(data.vah)} 上方活动，再观察向上扩展；单次越线不足以确认。`,
+    `若持续在 ${price(data.val)} 下方活动，再观察向下扩展；还要看能否回到区内。`,
+    `若仍在 ${range} 之间反复，就仍是区内活动，暂不能据此选定涨跌方向。`,
+  ]
+  return result
+}
+
 function renderPage(container, ctx) {
   container.innerHTML = ''
   const wrap = el('div', CSS.wrap)
@@ -237,6 +346,11 @@ function renderPage(container, ctx) {
   const banner = el('div', CSS.banner)
   banner.style.display = 'none'
   wrap.appendChild(banner)
+  const explanation = el('section', CSS.explanation)
+  explanation.setAttribute('role', 'region')
+  explanation.setAttribute('aria-label', '白话讲解')
+  explanation.style.display = 'none'
+  wrap.appendChild(explanation)
   const chips = el('div', CSS.chips)
   wrap.appendChild(chips)
   const panel = el('div', CSS.panel)
@@ -294,10 +408,11 @@ function renderPage(container, ctx) {
   }
 
   function clearResult() {
-    for (const node of [panel, notesBox, liveRow, signalsRow, chips, legendBox]) {
+    for (const node of [panel, notesBox, liveRow, signalsRow, chips, legendBox, explanation]) {
       node.innerHTML = ''
     }
     banner.style.display = 'none'
+    explanation.style.display = 'none'
     lastPoc = lastKey = lastData = lastContext = null
   }
 
@@ -382,11 +497,43 @@ function renderPage(container, ctx) {
     }
   }
 
+  function renderExplanation(data, previous, failed = false) {
+    const expanded = explanation.querySelector('details')?.open || false
+    const text = buildExplanation(data, previous, failed)
+    explanation.innerHTML = ''
+    explanation.style.display = ''
+    explanation.appendChild(el('h2', { fontSize: 15, margin: '0 0 8px', fontWeight: 600 }, text.title))
+    if (text.warning) explanation.appendChild(el('p', { color: '#d97706', margin: '0 0 8px' }, text.warning))
+    explanation.appendChild(el('p', { fontSize: 14, fontWeight: 600, margin: '0 0 10px' }, `一句话看懂：${text.summary}`))
+    for (const row of [...text.details, { label: '较上次更新', text: text.change }]) {
+      const line = el('p', { margin: '5px 0' })
+      line.append(el('strong', null, `${row.label}：`), document.createTextNode(row.text))
+      explanation.appendChild(line)
+    }
+    if (text.watch.length) {
+      explanation.appendChild(el('strong', { display: 'block', marginTop: 10 }, '接下来观察（条件，不是预测）'))
+      const list = el('ul', { margin: '6px 0 10px', paddingLeft: 20 })
+      for (const item of text.watch) list.appendChild(el('li', { margin: '4px 0' }, item))
+      explanation.appendChild(list)
+    }
+    const glossary = el('details', { marginTop: 10, fontSize: 12 })
+    glossary.open = expanded
+    glossary.appendChild(el('summary', { cursor: 'pointer' }, '术语翻译：价值区、POC、IB、字母是什么意思？'))
+    for (const item of [
+      '价值区（VAL～VAH）：主要活动区，算法覆盖约 70% 的 TPO 格子；不是合理估值，也不是上涨概率。',
+      'POC：被最多时段覆盖的价格档；不是成交量最大的价位，也不是主力成本线。',
+      'IB：开盘后前 60 分钟的高低区间；10:30 前尚未定型。',
+      '字母：每个字母是一段时间。同段同价格档只记一次，不代表成交笔数或精确停留时长。',
+    ]) glossary.appendChild(el('p', { margin: '6px 0' }, item))
+    explanation.append(glossary, el('p', { opacity: 0.65, fontSize: 12, margin: '10px 0 0' }, text.caution))
+  }
+
   function renderProfile(data, key) {
     renderLive(data)
     renderSignals(data)
+    renderExplanation(data, lastContext === key ? lastData : null)
     chips.innerHTML = ''
-    const drift = (lastPoc === null || lastKey !== key) ? null : Number(data.poc) - lastPoc
+    const drift = (lastPoc === null || lastKey !== key || !sameProfileBasis(data, lastData)) ? null : Number(data.poc) - lastPoc
     const pocChip = chip(
       'POC 控制点',
       `${num(data.poc, 2)}${drift ? (drift > 0 ? ` ▲${drift.toFixed(2)}` : ` ▼${Math.abs(drift).toFixed(2)}`) : ''}`,
@@ -479,7 +626,7 @@ function renderPage(container, ctx) {
     const legend = (data.letters_legend || [])
       .map((x) => `${x.label}=第${x.seg + 1}段`)
       .join('　')
-    legendBox.textContent = `字母＝时段：${legend}　│　价格档宽 ${data.step} 元　│　段长 ${data.segment_minutes} 分钟`
+    legendBox.textContent = `字母＝时段：${legend}　│　价格档宽 ${data.step} ${profileUnit(data)}　│　段长 ${data.segment_minutes} 分钟`
 
     lastPoc = Number(data.poc)
     lastKey = key
@@ -518,6 +665,7 @@ function renderPage(container, ctx) {
       if (disposed || seq !== requestSeq) return
       const message = (err && (err.detail || err.message)) || String(err)
       if (lastData && lastContext === context) {
+        renderExplanation(lastData, null, true)
         setStatus(`刷新失败：${message}；保留上次有效结果（${lastData.live?.as_of || lastData.date}）`, 'error')
         scheduleRefresh(lastData, true)
       } else {

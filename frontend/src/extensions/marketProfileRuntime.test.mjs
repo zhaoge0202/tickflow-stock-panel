@@ -73,6 +73,71 @@ describe('四度空间真实页面的请求与刷新生命周期', () => {
     return request.mock.calls.filter(([, path]) => path.startsWith('/profile'))
   }
 
+  function explanation() {
+    return container.querySelector('[aria-label="白话讲解"]')
+  }
+
+  it('讲解复用同一响应与轮询，不增加请求或计时器，保留术语展开状态', async () => {
+    let calls = 0
+    await mount(() => profile({ close: ++calls === 1 ? 10.01 : 10.03,
+      live: { ...profile().live, as_of: `${TODAY} 09:59:${calls === 1 ? '00' : '30'}` },
+    }))
+    expect(explanation().textContent).toContain('一句话看懂')
+    expect(explanation().textContent).toContain('10.01 元')
+    const glossary = explanation().querySelector('details')
+    glossary.open = true
+    await vi.advanceTimersByTimeAsync(1)
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(1)
+    await vi.advanceTimersByTimeAsync(20000)
+    expect(explanation().textContent).toContain('回升 0.02 元')
+    expect(explanation().querySelector('details').open).toBe(true)
+    expect(profileRequests()).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(vi.getTimerCount()).toBe(1)
+  })
+
+  it('刷新报错时讲解同步标明保留旧快照，恢复后移除警告', async () => {
+    let calls = 0
+    await mount(() => {
+      if (++calls === 2) throw new Error('临时断网')
+      return profile()
+    })
+    await vi.advanceTimersByTimeAsync(20000)
+    expect(explanation().textContent).toContain('本次刷新失败')
+    expect(explanation().textContent).toContain('暂不判断当前状态')
+    expect(explanation().textContent).not.toContain('接下来观察（条件')
+    await vi.advanceTimersByTimeAsync(20000)
+    expect(explanation().textContent).not.toContain('本次刷新失败')
+  })
+
+  it('切标的失败清空旧讲解，空代码和晚到响应不能恢复它', async () => {
+    const pending = deferred()
+    await mount(path => path.includes('399001.SZ') ? pending.promise : profile())
+    button('深证').click()
+    expect(explanation().style.display).toBe('none')
+    submitSymbol('')
+    pending.resolve(profile({ symbol: '399001.SZ' }))
+    await settle()
+    expect(explanation().textContent).toBe('')
+    expect(explanation().style.display).toBe('none')
+  })
+
+  it('换档宽或来源时讲解与POC漂移都不跨口径比较', async () => {
+    let calls = 0
+    await mount(() => profile(++calls === 1 ? {} : { step: 0.02, poc: 10.02, data_source: 'stock_live_1m' }))
+    await vi.advanceTimersByTimeAsync(20000)
+    expect(explanation().textContent).toContain('暂无可比')
+    expect(container.textContent).not.toContain('▲0.01')
+  })
+
+  it('指数图例与白话讲解使用点，且不以代码猜测单位', async () => {
+    await mount(() => profile({ data_source: 'index_live_1m', symbol: '000001.SH', step: 2 }))
+    expect(explanation().textContent).toContain('10.01 点')
+    expect(container.textContent).toContain('价格档宽 2 点')
+    expect(container.textContent).not.toContain('价格档宽 2 元')
+  })
+
   it.each([240, 241, 242])('完整分钟计数不显示大于一的分数：%s', async bars => {
     await mount(() => profile({ bars, bars_expected: 240 }))
     const count = [...container.querySelectorAll('span')].find(el => el.textContent === '分钟 K').parentElement
