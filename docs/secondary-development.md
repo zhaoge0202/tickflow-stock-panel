@@ -261,6 +261,8 @@ def setup(registrar: BackendExtensionRegistrar) -> None:
 
 核心数据层初始化完成后，可选的 `startup(context: ExtensionContext)` 会收到数据目录和只读仓库协议。启动钩子失败只记录错误，不阻止主程序启动。
 
+`context.minute_reader` 是可选的只读分钟能力（API v1 的兼容新增字段）。存在时可调用 `read_minute(symbol, trade_date)`，返回 `MinuteSnapshot(asset_type, frame)`；`frame` 为宿主已规范化的单标的单日分钟帧，北京墙上时间、价格基准随本地分钟库。宿主复用当前分钟源路由及共享请求，快照缓存 30 秒且有数量和内存上限；不写盘、不启动采集线程。取数失败或源切换时抛异常，扩展应明确降级。旧上下文或缺少该字段时保留原本地读取行为，不得假设整个 `app.state` 可访问。
+
 完整后端模板位于 [`backend/app/custom/_template.py.example`](../backend/app/custom/_template.py.example)。
 
 ### 4.3 后端契约要求

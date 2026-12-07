@@ -230,8 +230,14 @@ async def _application_lifespan(app: FastAPI):
 
     # 发布完整冻结快照后再启动行情与监控线程，避免首批事件使用未完成的注册表。
     from app.extensions.packages import start_managed_extensions
+    from app.services.extension_minutes import ExtensionMinuteReader
+
+    extension_context = current_extension_context(
+        data_dir=store.data_dir, repository=repo,
+        minute_reader=ExtensionMinuteReader(repo, lambda: app.state.capabilities),
+    )
     start_managed_extensions(
-        app, current_extension_context(data_dir=store.data_dir, repository=repo),
+        app, extension_context,
     )
 
     # 二次开发升级保护: 后台常备备份用户修改的程序文件 (无清单时自动停用)
@@ -567,7 +573,7 @@ async def _application_lifespan(app: FastAPI):
     # 源码内二次开发启动钩子: 仅暴露稳定只读上下文, 单个扩展失败不影响核心启动。
     extension_registry = app.state.extension_registry
     start_backend_extensions(
-        current_extension_context(data_dir=store.data_dir, repository=repo),
+        extension_context,
         extension_registry,
     )
     try:

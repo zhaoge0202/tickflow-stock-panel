@@ -1,6 +1,8 @@
 from app.extensions.contracts import (
     BACKEND_EXTENSION_API_VERSION,
     ExtensionContext,
+    MinuteReader,
+    MinuteSnapshot,
     NotificationFormatContext,
     NotificationFormatter,
 )
@@ -11,6 +13,8 @@ __all__ = [
     "BackendExtensionRegistrar",
     "BackendExtensionRegistry",
     "ExtensionContext",
+    "MinuteReader",
+    "MinuteSnapshot",
     "NotificationFormatContext",
     "NotificationFormatter",
 ]

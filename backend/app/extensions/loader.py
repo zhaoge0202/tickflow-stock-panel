@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
-from app.extensions.contracts import BACKEND_EXTENSION_API_VERSION, ExtensionContext
+from app.extensions.contracts import BACKEND_EXTENSION_API_VERSION, ExtensionContext, MinuteReader
 from app.extensions.registry import BackendExtensionRegistrar, BackendExtensionRegistry
 
 logger = logging.getLogger(__name__)
@@ -103,9 +103,10 @@ def start_backend_extensions(
             logger.warning("backend extension startup failed %s: %s", module_name, exc)
 
 
-def current_extension_context(*, data_dir, repository) -> ExtensionContext:
+def current_extension_context(*, data_dir, repository, minute_reader: MinuteReader | None = None) -> ExtensionContext:
     return ExtensionContext(
         api_version=BACKEND_EXTENSION_API_VERSION,
         data_dir=data_dir,
         repository=repository,
+        minute_reader=minute_reader,
     )

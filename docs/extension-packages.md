@@ -95,6 +95,8 @@ def startup(context):
 
 `setup` / `startup` 是同步函数。可注册 HTTP 路由和 `NotificationFormatter`，不支持替换核心引擎。外置接口必须位于 `/api/extensions/<包id>/`，不能覆盖核心或其他扩展，不接受 WebSocket 路由。初始化使用 `startup(context)`，不要依赖路由器自身的 lifespan。
 
+支持新只读分钟能力的宿主还会提供可选的 `context.minute_reader.read_minute(symbol, trade_date)`，返回 `MinuteSnapshot(asset_type, frame)`。它复用宿主已配置的分钟数据源和有界共享缓存，不写盘、不启动常驻任务；旧宿主字段可能缺失，扩展须通过能力检测保留本地读取路径。详见 [二开契约](secondary-development.md#43-后端契约要求)。
+
 配套页面使用 Page Pack SDK v1，`default.id` 与包 `id` 相同。用户确认信任后，浏览器先加载候选页面检查导出契约，成功才提交安装；预览阶段不执行 JS 或 Python。页面路由最终由宿主注册表检查，启动时发生冲突会显示在「已安装扩展」，需修正包后重新安装。
 
 ## 生效与失败隔离

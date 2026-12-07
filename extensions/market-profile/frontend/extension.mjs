@@ -10,6 +10,7 @@
 const EXT_ID = 'market.profile'
 const DEFAULT_SYMBOL = '000001.SZ'
 const LIVE_POLL_MS = 20000
+const UNITLESS_STYLE_KEYS = new Set(['fontWeight', 'lineHeight', 'opacity', 'flexGrow', 'flexShrink', 'order', 'zIndex'])
 
 const CSS = {
   wrap: { padding: '18px 20px 32px', fontSize: 13, lineHeight: 1.5 },
@@ -53,7 +54,8 @@ const CSS = {
     background: 'rgba(245,158,11,0.13)', border: '1px solid rgba(245,158,11,0.35)',
   },
   panel: {
-    border: '1px solid rgba(127,127,127,0.22)', borderRadius: 12, overflow: 'hidden',
+    border: '1px solid rgba(127,127,127,0.22)', borderRadius: 12,
+    overflowX: 'auto', overflowY: 'hidden',
     background: 'rgba(127,127,127,0.03)',
   },
   table: { width: '100%', borderCollapse: 'collapse', fontVariantNumeric: 'tabular-nums' },
@@ -62,7 +64,7 @@ const CSS = {
     width: 200, padding: '1px 10px', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
     letterSpacing: '0.08em', color: 'var(--accent, #3b82f6)', whiteSpace: 'nowrap',
   },
-  barCell: { padding: '1px 8px', width: '100%' },
+  barCell: { padding: '1px 8px', width: '100%', minWidth: 120 },
   count: { width: 54, textAlign: 'right', padding: '1px 10px', opacity: 0.7 },
   notes: { marginTop: 14, padding: 0, listStyle: 'none', display: 'grid', gap: 6 },
   note: { padding: '8px 12px', borderRadius: 10, background: 'rgba(127,127,127,0.08)' },
@@ -89,7 +91,13 @@ const PHASE_TEXT = {
 
 function el(tag, style, text) {
   const node = document.createElement(tag)
-  if (style) Object.assign(node.style, style)
+  if (style) {
+    // 原生 DOM 不会像 React 一样给数值长度补 px；缺单位会使柱高、字号等失效。
+    for (const [key, value] of Object.entries(style)) {
+      node.style[key] = typeof value === 'number' && !UNITLESS_STYLE_KEYS.has(key)
+        ? `${value}px` : value
+    }
+  }
   if (text !== undefined) node.textContent = String(text)
   return node
 }
@@ -150,15 +158,8 @@ async function fetchJson(ctx, path) {
 }
 
 function normalizeSymbol(raw) {
-  const s = String(raw || '').trim().toUpperCase()
-  if (!s) return ''
-  if (s.includes('.')) return s
-  if (/^\d{6}$/.test(s)) {
-    if (s[0] === '6' || s[0] === '9' || s[0] === '5') return `${s}.SH`
-    if (s[0] === '4' || s[0] === '8') return `${s}.BJ`
-    return `${s}.SZ`
-  }
-  return s
+  // 裸代码交由后端共享规则解析，避免两端把同一代码分到不同交易所。
+  return String(raw || '').trim().toUpperCase()
 }
 
 function renderPage(container, ctx) {
@@ -239,6 +240,9 @@ function renderPage(container, ctx) {
   const chips = el('div', CSS.chips)
   wrap.appendChild(chips)
   const panel = el('div', CSS.panel)
+  panel.tabIndex = 0
+  panel.setAttribute('role', 'region')
+  panel.setAttribute('aria-label', 'TPO 轮廓，可横向滚动查看完整时段和计数')
   wrap.appendChild(panel)
   const notesBox = el('ul', CSS.notes)
   wrap.appendChild(notesBox)
@@ -250,6 +254,10 @@ function renderPage(container, ctx) {
   let lastPoc = null
   let lastKey = null
   let lastData = null
+  let lastContext = null
+  let requestSeq = 0
+  let liveMinuteSupported = false
+  let serverToday = null
 
   function setStatus(text, tone) {
     status.textContent = text
@@ -263,10 +271,34 @@ function renderPage(container, ctx) {
     }
   }
 
-  function shouldPoll(data) {
-    if (!autoBox.checked || !data || !data.live) return false
-    if (data.live.phase === 'replay') return false
-    return data.live.phase === 'morning' || data.live.phase === 'afternoon'
+  function refreshDelay(data) {
+    const live = data && data.live
+    if (!autoBox.checked || !live || live.phase === 'replay') return null
+    if (data.date !== (live.now || '').slice(0, 10)) return null
+    if (live.phase === 'morning' || live.phase === 'afternoon') return LIVE_POLL_MS
+    const nextOpen = live.phase === 'pre_open' ? '09:30:00'
+      : live.phase === 'lunch_break' ? '13:00:00' : null
+    if (!nextOpen) return null
+    // 以服务器北京时间计算相对等待时间，不依赖浏览器时区或本机时钟。
+    const now = Date.parse(`${live.now.replace(' ', 'T')}+08:00`)
+    const target = Date.parse(`${data.date}T${nextOpen}+08:00`)
+    return Number.isFinite(now) && Number.isFinite(target)
+      ? Math.max(1000, target - now) : 60000
+  }
+
+  function scheduleRefresh(data, retry = false) {
+    clearTimer()
+    if (disposed) return
+    const delay = refreshDelay(data)
+    if (delay !== null) timer = setTimeout(load, retry ? Math.min(delay, 60000) : delay)
+  }
+
+  function clearResult() {
+    for (const node of [panel, notesBox, liveRow, signalsRow, chips, legendBox]) {
+      node.innerHTML = ''
+    }
+    banner.style.display = 'none'
+    lastPoc = lastKey = lastData = lastContext = null
   }
 
   function renderLive(data) {
@@ -282,8 +314,17 @@ function renderPage(container, ctx) {
 
     const srcLabel = data.data_source === 'index_30m' ? '指数 · 30 分钟'
       : data.data_source === 'index_1m' ? '指数 · 1 分钟'
-        : data.data_source === 'kline_minute' ? '个股 · 1 分钟' : (data.data_source || '')
+        : data.data_source === 'kline_etf_minute' ? 'ETF · 1 分钟'
+          : data.data_source === 'kline_minute' ? '个股 · 1 分钟'
+            : data.data_source === 'stock_live_1m' ? '个股 · 实时 1 分钟'
+              : data.data_source === 'etf_live_1m' ? 'ETF · 实时 1 分钟'
+                : data.data_source === 'index_live_1m' ? '指数 · 实时 1 分钟' : (data.data_source || '')
     if (srcLabel) liveRow.appendChild(el('span', { opacity: 0.6 }, srcLabel))
+    if (data.refresh?.message) {
+      liveRow.appendChild(el('span', { color: '#f59e0b' }, data.refresh.message))
+    } else if (autoBox.checked && serverToday === data.date && !liveMinuteSupported && live.phase !== 'replay') {
+      liveRow.appendChild(el('span', { opacity: 0.6 }, '当前宿主仅刷新本地分钟数据'))
+    }
     liveRow.appendChild(el('span', { opacity: 0.75 }, `数据时间 ${(live.as_of || '').slice(11) || '—'}`))
     if (live.phase === 'replay') {
       liveRow.appendChild(el('span', { opacity: 0.75, color: '#f59e0b' },
@@ -298,8 +339,12 @@ function renderPage(container, ctx) {
         `已收 ${live.closed_segments}/${data.segments} 段 · 当前 ${live.current_segment_label} 段 ${live.segment_elapsed_minutes}/${live.segment_minutes} 分钟`))
     }
     if (autoBox.checked) {
+      const nextOpen = live.phase === 'pre_open' ? '09:30' : '13:00'
+      const delay = refreshDelay(data)
       liveRow.appendChild(el('span', { opacity: 0.55 },
-        shouldPoll(data) ? `每 ${LIVE_POLL_MS / 1000}s 自动刷新` : '非交易时段，自动刷新已暂停'))
+        delay === null ? '当前轮廓不进行实时刷新'
+          : live.phase === 'pre_open' || live.phase === 'lunch_break'
+            ? `休市中，${nextOpen} 自动恢复` : `每 ${LIVE_POLL_MS / 1000}s 自动刷新`))
     }
 
     if (live.provisional) {
@@ -337,11 +382,10 @@ function renderPage(container, ctx) {
     }
   }
 
-  function renderProfile(data) {
+  function renderProfile(data, key) {
     renderLive(data)
     renderSignals(data)
     chips.innerHTML = ''
-    const key = `${data.symbol}|${data.date}`
     const drift = (lastPoc === null || lastKey !== key) ? null : Number(data.poc) - lastPoc
     const pocChip = chip(
       'POC 控制点',
@@ -358,7 +402,8 @@ function renderPage(container, ctx) {
       chip((data.live && data.live.provisional) ? '现价 / 位置' : '收盘 / 位置',
         `${num(data.close, 2)} · ${data.va_position === 'inside' ? '区内' : data.va_position === 'above' ? '区上' : '区下'}`),
       chip('形态', data.shape === 'double' ? '双峰' : `${data.shape} 形`),
-      chip('分钟 K', `${data.bars}/${data.bars_expected || 242}`),
+      chip('分钟 K', data.bars > (data.bars_expected || 240)
+        ? `${data.bars} 根` : `${data.bars}/${data.bars_expected || 240}`),
     )
     if (data.previous) {
       chips.appendChild(chip(
@@ -410,7 +455,7 @@ function renderPage(container, ctx) {
       const rail = el('div', { height: 9, borderRadius: 4, background: 'rgba(127,127,127,0.16)' })
       const fill = el('div', {
         height: '100%',
-        width: `${Math.max(2, (row.tpo / maxTpo) * 100)}%`,
+        width: `${row.tpo > 0 ? Math.max(2, (row.tpo / maxTpo) * 100) : 0}%`,
         borderRadius: 4,
         background: row.price === data.poc
           ? '#ef4444'
@@ -441,38 +486,47 @@ function renderPage(container, ctx) {
   }
 
   async function load() {
+    const seq = ++requestSeq
     clearTimer()
     const symbol = normalizeSymbol(symbolInput.value)
     if (!symbol) {
+      clearResult()
       setStatus('请填写标的代码', 'error')
+      calcBtn.disabled = false
       return
     }
+    const at = (replayInput.value || '').trim()
+    const qs = new URLSearchParams({ symbol, segment: segSelect.value })
+    if (dateSelect.value) qs.set('date', dateSelect.value)
+    if (at) qs.set('at', at)
+    if (autoBox.checked && liveMinuteSupported && dateSelect.value === serverToday && !at) {
+      qs.set('live', 'true')
+    }
+    const context = qs.toString()
+    if (lastContext !== context) clearResult()
     setStatus('计算中…')
     calcBtn.disabled = true
     try {
-      const qs = new URLSearchParams({ symbol, segment: segSelect.value })
-      if (dateSelect.value) qs.set('date', dateSelect.value)
-      const at = (replayInput.value || '').trim()
-      if (at) qs.set('at', at)
-      const data = await fetchJson(ctx, `/profile?${qs.toString()}`)
-      if (disposed) return
-      renderProfile(data)
+      const data = await fetchJson(ctx, `/profile?${context}`)
+      if (disposed || seq !== requestSeq) return
+      renderProfile(data, context)
       lastData = data
+      lastContext = context
       setStatus(`已计算 ${data.symbol} ${data.date}${at ? ` · 回放 ${at}` : ''}`)
-      if (shouldPoll(data)) {
-        timer = setTimeout(load, LIVE_POLL_MS)
-      }
+      scheduleRefresh(data)
     } catch (err) {
-      if (disposed) return
-      panel.innerHTML = ''
-      notesBox.innerHTML = ''
-      liveRow.innerHTML = ''
-      banner.style.display = 'none'
+      if (disposed || seq !== requestSeq) return
       const message = (err && (err.detail || err.message)) || String(err)
-      setStatus(`失败：${message}`, 'error')
-      notesBox.appendChild(el('li', CSS.note, `请确认 ${symbol} 在该交易日有分钟 K 数据，或换一个交易日。`))
+      if (lastData && lastContext === context) {
+        setStatus(`刷新失败：${message}；保留上次有效结果（${lastData.live?.as_of || lastData.date}）`, 'error')
+        scheduleRefresh(lastData, true)
+      } else {
+        clearResult()
+        setStatus(`失败：${message}`, 'error')
+        notesBox.appendChild(el('li', CSS.note, `请确认 ${symbol} 在该交易日有分钟 K 数据，或换一个交易日。`))
+      }
     } finally {
-      if (!disposed) calcBtn.disabled = false
+      if (!disposed && seq === requestSeq) calcBtn.disabled = false
     }
   }
 
@@ -481,7 +535,13 @@ function renderPage(container, ctx) {
       const meta = await fetchJson(ctx, '/meta')
       if (disposed) return
       dateSelect.innerHTML = ''
-      const dates = meta.dates || []
+      liveMinuteSupported = meta.live_minute_supported === true
+      serverToday = meta.today || null
+      const dates = [...(meta.dates || [])]
+      if (!dates.length && liveMinuteSupported && serverToday
+          && ['morning', 'lunch_break', 'afternoon', 'closed'].includes(meta.market_phase)) {
+        dates.push(serverToday)
+      }
       if (!dates.length) {
         setStatus('本地没有分钟 K 数据（data/kline_minute 为空）', 'error')
         return
@@ -491,9 +551,10 @@ function renderPage(container, ctx) {
         opt.value = d
         dateSelect.appendChild(opt)
       }
-      dateSelect.value = meta.latest
+      dateSelect.value = meta.latest || dates[0]
       await load()
     } catch (err) {
+      if (disposed) return
       const message = (err && (err.detail || err.message)) || String(err)
       setStatus(`初始化失败：${message}`, 'error')
     }
@@ -506,9 +567,8 @@ function renderPage(container, ctx) {
   })
   segSelect.addEventListener('change', load)
   autoBox.addEventListener('change', () => {
-    clearTimer()
-    if (autoBox.checked && lastData && shouldPoll(lastData)) timer = setTimeout(load, LIVE_POLL_MS)
-    else if (lastData) renderLive(lastData)
+    scheduleRefresh(lastData)
+    if (lastData) renderLive(lastData)
   })
   liveBtn.addEventListener('click', () => {
     replayInput.value = ''
@@ -526,6 +586,7 @@ function renderPage(container, ctx) {
 
   return () => {
     disposed = true
+    requestSeq += 1
     clearTimer()
     container.innerHTML = ''
   }
