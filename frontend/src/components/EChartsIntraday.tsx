@@ -14,6 +14,7 @@ import {
   type DailySummary,
 } from '@/lib/intraday-chart'
 import { useChartTheme, type ChartTheme } from '@/lib/theme'
+import { fmtBigNum } from '@/lib/format'
 import { intradayScale } from '@/lib/intraday-scale'
 
 type YMode = 'adaptive' | 'limit'
@@ -44,12 +45,7 @@ interface Props {
   showAvgLine?: boolean
 }
 
-function fmtAmt(v: number | null | undefined): string {
-  if (v == null || !Number.isFinite(v)) return '—'
-  if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(2)}亿`
-  if (v >= 10_000) return `${(v / 10_000).toFixed(0)}万`
-  return v.toFixed(0)
-}
+const fmtAmt = fmtBigNum
 
 function isValidPrice(v: number | null | undefined): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v > 0

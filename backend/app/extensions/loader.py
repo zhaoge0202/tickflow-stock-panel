@@ -103,10 +103,15 @@ def start_backend_extensions(
             logger.warning("backend extension startup failed %s: %s", module_name, exc)
 
 
-def current_extension_context(*, data_dir, repository, minute_reader: MinuteReader | None = None) -> ExtensionContext:
+def current_extension_context(
+    *, data_dir, repository, minute_reader: MinuteReader | None = None,
+) -> ExtensionContext:
+    from app.extensions.market_access import CoreMarketAccess
+
     return ExtensionContext(
         api_version=BACKEND_EXTENSION_API_VERSION,
         data_dir=data_dir,
         repository=repository,
         minute_reader=minute_reader,
+        market=CoreMarketAccess(data_dir, repository),
     )

@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import date
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -214,6 +215,9 @@ class StrategyDef:
     minute_daily_bars: int = 0
     # 模块 SCORING 常量的因子键 (custom_factor_* 排名策略用; 策略包闭包消费)
     scoring_columns: tuple[str, ...] = ()
+    # 模块 TAKE_PROFIT 常量（正收益比例, 如 0.10 = +10% 止盈）; 与 STOP_LOSS 对称,
+    # 供回测/实盘风控读取（此前遗漏, 模块常量不生效）
+    take_profit: float | None = None
 
 
 @dataclass
@@ -293,6 +297,11 @@ def _live_bar_progress(current: pl.DataFrame) -> float | None:
     if not (0.0 < progress < 1.0):
         return None
     return progress
+
+
+@lru_cache(maxsize=32)
+def _validate_dependency_source(source, validate):
+    validate(source, extra_allowed_import_modules=frozenset({"collections.abc", "types", "typing"}))
 
 
 class StrategyEngine:
@@ -445,8 +454,8 @@ class StrategyEngine:
         return None
 
     @staticmethod
-    def _load_file(path: Path) -> StrategyDef:
-        """从 Python 文件加载策略定义"""
+    def _validate_file(path: Path) -> tuple[str, frozenset[str]]:
+        """校验策略及同目录依赖，返回源码和可导入的依赖名称。"""
         # 纵深防御: 执行前再跑一次 AST 安全校验, 防止策略文件被直接篡改
         # 绕过 API 校验后, 在 exec_module 时执行恶意代码。
         dependency_paths = [
@@ -463,13 +472,12 @@ class StrategyEngine:
                 extra_allowed_import_modules=dependency_names,
             )
             for dependency_path in dependency_paths:
-                AIStrategyGenerator._validate_safety(
+                # Local helpers can be shared by dozens of strategies. Read
+                # their actual content each time and cache only a successful
+                # check of that exact source.
+                _validate_dependency_source(
                     dependency_path.read_text(encoding="utf-8"),
-                    extra_allowed_import_modules=frozenset({
-                        "collections.abc",
-                        "types",
-                        "typing",
-                    }),
+                    AIStrategyGenerator._validate_safety,
                 )
         except ValueError:
             raise
@@ -479,6 +487,12 @@ class StrategyEngine:
             # fail-closed: 文件读不到/读不懂时不得放行到 exec_module,
             # 否则异常输入即可让校验静默跳过 (GH #475 同类逃逸)。
             raise ValueError(f"策略安全校验失败: {e}") from e
+        return code, dependency_names
+
+    @staticmethod
+    def _load_file(path: Path) -> StrategyDef:
+        """从 Python 文件加载策略定义"""
+        _, dependency_names = StrategyEngine._validate_file(path)
 
         spec = importlib.util.spec_from_file_location(path.stem, path)
         if spec is None or spec.loader is None:
@@ -649,6 +663,7 @@ class StrategyEngine:
             entry_signals=getattr(mod, "ENTRY_SIGNALS", []),
             exit_signals=getattr(mod, "EXIT_SIGNALS", []),
             stop_loss=getattr(mod, "STOP_LOSS", None),
+            take_profit=getattr(mod, "TAKE_PROFIT", None),
             trailing_stop=getattr(mod, "TRAILING_STOP", None),
             trailing_take_profit_activate=getattr(mod, "TRAILING_TAKE_PROFIT_ACTIVATE", None),
             trailing_take_profit_drawdown=getattr(mod, "TRAILING_TAKE_PROFIT_DRAWDOWN", None),
@@ -823,7 +838,7 @@ class StrategyEngine:
                 )
                 required = max(
                     required,
-                    int(strategy.matrix_strategy.required_warmup_bars(params)) + 1,
+                    self._matrix_history_bars(strategy, params),
                 )
             elif strategy.execution_backend == "composite":
                 # composite 预热 = 各子策略预热的 max。
@@ -887,7 +902,7 @@ class StrategyEngine:
             matrix_ids.append(strategy_id)
             max_warmup = max(
                 max_warmup,
-                int(strategy.matrix_strategy.required_warmup_bars(params)) + 1,
+                self._matrix_history_bars(strategy, params),
                 scoring_warmup_bars(
                     effective_scoring(
                         strategy.meta.get("scoring"),
@@ -1217,11 +1232,11 @@ class StrategyEngine:
         limit = self._result_limit(s, overrides)
         order_desc = s.meta.get("descending", True)
         if "score" in df.columns:
-            df = df.sort("score", descending=order_desc)
+            df = df.sort("score", descending=order_desc, nulls_last=True)
         elif s.meta.get("order_by") and s.meta["order_by"] != "score":
             ob = s.meta["order_by"]
             if ob in df.columns:
-                df = df.sort(ob, descending=order_desc)
+                df = df.sort(ob, descending=order_desc, nulls_last=True)
         if limit is not None:
             df = df.head(limit)
 
@@ -1446,6 +1461,14 @@ class StrategyEngine:
         return matrix
 
     @staticmethod
+    def _matrix_history_bars(strategy: StrategyDef, params: dict) -> int:
+        from app.factors.registry import factor_warmup_bars
+
+        required = int(strategy.matrix_strategy.required_warmup_bars(params)) + 1
+        fields = getattr(strategy.matrix_strategy, "required_fields_for_params", None)
+        return max(required, factor_warmup_bars(fields(params))) if callable(fields) else required
+
+    @staticmethod
     def _matrix_field_columns(
         strategy: StrategyDef,
         overrides: dict | None = None,
@@ -1653,9 +1676,11 @@ class StrategyEngine:
                 continue
             score = float(signals.score[target_time, int(asset_id)])
             ranked.append((score, {**row, "score": score}))
+        # build_matrix_score 已将 descending=False / SCORING_DIRECTION_LOW 统一折算为
+        # 「分值越高越优」口径, 此处固定降序排列 (非有限值恒垫底), 避免对升序策略二次反转。
         ranked.sort(
-            key=lambda item: item[0],
-            reverse=bool(strategy.meta.get("descending", True)),
+            key=lambda item: (bool(np.isfinite(item[0])), item[0] if np.isfinite(item[0]) else 0.0),
+            reverse=True,
         )
         limit = self._result_limit(strategy, overrides)
         selected_rows = ranked if limit is None else ranked[:limit]

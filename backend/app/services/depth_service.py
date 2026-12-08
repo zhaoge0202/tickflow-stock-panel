@@ -105,6 +105,8 @@ class DepthService:
 
         残缺判定: 已落盘条数明显少于当前 enriched 涨跌停数 (例如旧文件只覆盖
         部分涨停, 前端会大量显示「待确认」)。此时强制重拉并覆盖定版。
+        历史交易日的已定版 parquet 与盘前/盘中重启一律只恢复缓存, 不重拉,
+        否则会用当日盘口覆写历史定版封单。
         """
         if not self._has_capability():
             logger.info("depth sealed: %s 不可用, 跳过启动补跑", self._capability_label())
@@ -113,6 +115,22 @@ class DepthService:
         if self._persisted_for_date(today) and not self._depth5_incomplete(today):
             # parquet 已存在且覆盖完整: 恢复内存缓存(避免重启后每次查询都读 parquet)
             self._restore_from_parquet(today)
+            return
+        if self._repo is None:
+            return
+        enriched, enriched_date = self._repo.get_enriched_latest()
+        if enriched.is_empty() or enriched_date is None:
+            return
+        if enriched_date != today and self._persisted_for_date(enriched_date):
+            # 周末/节假日/盘前重启: 已有最近交易日定版 parquet, 仅恢复内存缓存,
+            # 绝不覆写历史定版封单
+            self._restore_from_parquet(enriched_date)
+            return
+        if enriched_date != today or cn_now().time() < dt_time(15, 0):
+            logger.info(
+                "depth sealed: 非当日收盘后 (enriched=%s, today=%s), 跳过启动补跑以免覆写历史盘口",
+                enriched_date, today,
+            )
             return
         if self._persisted_for_date(today):
             logger.info("depth sealed: 当天定版残缺, 启动补跑重拉")
@@ -169,7 +187,7 @@ class DepthService:
         if not out.exists():
             return
         try:
-            df = pl.read_parquet(out)
+            df = pl.read_parquet(out, glob=False)
             cache: dict[str, dict] = {}
             for row in df.to_dicts():
                 sym = row.get("symbol")
@@ -530,7 +548,7 @@ class DepthService:
         if not out.exists():
             return {}
         try:
-            df = pl.read_parquet(out)
+            df = pl.read_parquet(out, glob=False)
         except Exception as e:  # noqa: BLE001
             logger.warning("depth5 parquet 读取失败: %s", e)
             return {}

@@ -304,3 +304,66 @@ def test_polars_panel_minute_fill_independent_of_current_close():
         fills[c5] = result.trades[0].entry_price
     assert fills[10.6] == pytest.approx(fills[9.6])
     assert fills[10.6] == pytest.approx(10.0)
+
+
+def test_load_minute_for_fills_selects_reader_by_price_basis():
+    """qfq (raw_prices=False) 必须走 get_minute_by_dates, hfq/dynamic (raw_prices=True) 才走 get_minute_for_backtest。"""
+    qfq_df = _sample_minute_df()
+    raw_df = qfq_df.with_columns((pl.col(c) * 2.0).alias(c) for c in ("open", "high", "low", "close"))
+    calls: list[str] = []
+
+    class _DualBasisRepo:
+        def get_minute_by_dates(self, symbols, dates, asset_type="stock"):
+            calls.append("qfq")
+            return qfq_df
+
+        def get_minute_for_backtest(self, symbols, dates, asset_type="stock"):
+            calls.append("raw")
+            return raw_df
+
+    repo = _DualBasisRepo()
+    qfq_out = BacktestEngine._load_minute_for_fills(repo, ["000001.SZ"], {"2024-01-02"}, "stock")
+    raw_out = BacktestEngine._load_minute_for_fills(
+        repo, ["000001.SZ"], {"2024-01-02"}, "stock", raw_prices=True,
+    )
+    assert calls == ["qfq", "raw"]
+    assert qfq_out[("000001.SZ", "2024-01-02")][0, 0] == pytest.approx(10.0)
+    assert raw_out[("000001.SZ", "2024-01-02")][0, 0] == pytest.approx(20.0)
+
+
+@pytest.mark.parametrize("method", [
+    "simulate_portfolio", "simulate_independent_candidates",
+    "simulate_portfolio_legacy", "simulate_independent_candidates_legacy",
+])
+def test_daily_close_signal_cannot_use_an_earlier_minute_price(method):
+    minute = _sample_minute_df("A").with_columns(
+        (pl.col("datetime") + pl.duration(days=3)).alias("datetime")
+    )
+    engine = BacktestEngine(repo=_FakeRepo(minute))
+    simulate = getattr(engine, method)
+    for close, expected_prices in [(9.6, []), (10.6, [10.6])]:
+        panel = _ma5_panel(close)
+        result = simulate(panel, panel["close"] > 10.5, pl.Series([False] * 6), MatcherConfig(
+            entry_fill="close_t", exit_fill="open_t+1", minute_fill=True,
+            slippage_bps=0, fees_pct=0, max_positions=1, max_hold_days=1,
+        ))
+        assert [trade.entry_price for trade in result.trades] == pytest.approx(expected_prices)
+
+
+@pytest.mark.parametrize("method", [
+    "simulate_portfolio", "simulate_independent_candidates",
+    "simulate_portfolio_legacy", "simulate_independent_candidates_legacy",
+])
+def test_close_exit_with_next_open_entry_keeps_the_closing_price(method):
+    panel = _ma5_panel(10.6)
+    minute = _sample_minute_df("A").with_columns(
+        (pl.col("datetime") + pl.duration(days=3)).alias("datetime")
+    )
+    engine = BacktestEngine(repo=_FakeRepo(minute))
+    simulate = getattr(engine, method)
+    result = simulate(panel, pl.Series([False, True, False, False, False, False]),
+                      panel["close"] > 10.5, MatcherConfig(
+                          entry_fill="open_t+1", exit_fill="close_t", minute_fill=True,
+                          slippage_bps=0, fees_pct=0, max_positions=1,
+                      ))
+    assert [trade.exit_price for trade in result.trades] == pytest.approx([10.6])

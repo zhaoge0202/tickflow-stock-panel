@@ -40,7 +40,7 @@ from typing import ClassVar
 import polars as pl
 
 from app.market_time import CN_TZ, cn_now, cn_today, is_trading_weekday
-from app.parquet import scan_daily_parquet
+from app.parquet import parquet_glob, scan_daily_parquet
 from app.polars_guard import guarded_collect
 from app.services.index_const import CORE_INDEX_SYMBOLS
 from app.services.index_const import CORE_INDEX_SYMBOLS as DEFAULT_CORE_INDEX_SYMBOLS
@@ -3071,7 +3071,7 @@ class QuoteService:
         if cached is not None and cached[0] == key:
             return cached[1]
         frame = guarded_collect(
-            scan_daily_parquet([entry[0] for entry in files])
+            scan_daily_parquet([entry[0] for entry in files], glob=False)
             .select(columns)
             .filter((pl.col("date") >= today - timedelta(days=150)) & (pl.col("date") != today))
             .sort(["symbol", "date"]),
@@ -3206,8 +3206,9 @@ class QuoteService:
                     if part_dir.is_dir():
                         hist_paths.extend(str(p) for p in part_dir.glob("*.parquet"))
                     cursor += timedelta(days=1)
-                # 分区命名与预期不符时回退到全量 glob, 保持兼容。
-                hist_source = hist_paths if hist_paths else str(daily_dir / "**" / "*.parquet")
+                # 分区命名与预期不符时回退到全量 glob, 保持兼容; parquet_glob 负责
+                # Windows 上目录名大小写/Unicode 的转义。
+                hist_source = hist_paths if hist_paths else parquet_glob(daily_dir)
                 ohlcv_cols = ["symbol", "date", "open", "high", "low", "close", "volume", "amount", "quote_ts"]
                 # ETF/指数没有股票的 live_agg, 复用不含当日的历史输入,
                 # 避免每轮为少量指数重扫全指数历史; 当日价格仍逐轮重算。
@@ -3227,7 +3228,7 @@ class QuoteService:
                 factors = pl.DataFrame()
                 if factor_path and factor_path.exists():
                     try:
-                        factors = pl.read_parquet(factor_path)
+                        factors = pl.read_parquet(factor_path, glob=False)
                     except Exception as e:  # noqa: BLE001
                         # fail-visible: 复权因子读失败继续算会让本轮 enriched 以
                         # 不复权口径落盘并进缓存, 后续增量轮以此为基准 — 必须留痕

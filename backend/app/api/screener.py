@@ -18,7 +18,13 @@ from pydantic import BaseModel
 from app.config import settings
 from app.db_safe import quote_ident
 from app.market_time import DAILY_STRATEGY_READY_TIME, cn_now
-from app.services import screener_views, screener_work, strategy_cache, strategy_run_queue
+from app.services import (
+    screener_views,
+    screener_work,
+    strategy_cache,
+    strategy_pool,
+    strategy_run_queue,
+)
 from app.services.auction_confirmation import confirm_cached_strategy_results
 from app.services.auction_preselect import build_preselect_payload
 from app.services.focus_versions import build_focus_three_versions
@@ -539,6 +545,7 @@ def strategies(
     if engine is None:
         raise HTTPException(status_code=503, detail="策略引擎未初始化")
     presets = []
+    library = strategy_pool.library_metadata(data_dir)
     for meta in engine.list_strategies():
         if meta.get("research_only"):
             continue
@@ -552,6 +559,7 @@ def strategies(
             **meta,
             "name": overrides.get("name") or meta["name"],
             "description": overrides.get("description") or meta.get("description", ""),
+            "library": library.get(sid),
         })
 
     return {"presets": presets, "load_errors": engine.load_errors()}

@@ -5,6 +5,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { ArrowUpRight, Check, Database, Gauge, GripVertical, Info, Loader2, Play, RefreshCw, RotateCcw, Scale, Sparkles, Timer } from 'lucide-react'
 import { DatePicker } from '@/components/DatePicker'
 import { api, type AlertEvent, type DataStatus, type EquityPremium } from '@/lib/api'
+import { getFrontendExtensionRoutes } from '@/extensions/registry'
 import { QK } from '@/lib/queryKeys'
 import { DimensionMembersDialog, type DimensionMembersTarget } from '@/components/DimensionMembersDialog'
 import { useDataStatus, useCapabilities, useSettings, usePreferences } from '@/lib/useSharedQueries'
@@ -17,7 +18,7 @@ import { scoreColor, quoteAge } from '@/components/dashboard/shared'
 import { DashboardGrid } from '@/components/dashboard/DashboardGrid'
 import { AddWidgetPanel } from '@/components/dashboard/AddWidgetPanel'
 import { useDashboardLayout } from '@/components/dashboard/useDashboardLayout'
-import { DEFAULT_LAYOUT, widgetDef, type WidgetCtx } from '@/components/dashboard/registry'
+import { DEFAULT_LAYOUT, widgetDef, type DashboardPreviewSource, type WidgetCtx } from '@/components/dashboard/registry'
 import { cloneItems, GRID_COLS, type WidgetType } from '@/components/dashboard/layout'
 import { cn } from '@/lib/cn'
 
@@ -33,9 +34,6 @@ export function resolveHasNoData(ds?: DataStatus): boolean {
   if (isDataStatusPending(ds)) return false
   return (ds.enriched?.trading_days ?? 0) === 0 && (ds.daily?.trading_days ?? 0) === 0
 }
-
-/** 打开个股预览的来源榜 (用于行高亮与切股导航列表) */
-type PreviewSource = 'gain' | 'loss' | 'amount' | 'active' | 'concept' | 'industry' | 'alert'
 
 function n(v: number | null | undefined) {
   return typeof v === 'number' && Number.isFinite(v) ? v : null
@@ -175,6 +173,7 @@ function EquityPremiumBanner({ data }: { data?: EquityPremium | null }) {
 
 export function Dashboard() {
   const qc = useQueryClient()
+  const extensionPaths = useMemo(() => new Set<string>(getFrontendExtensionRoutes().map(route => route.path)), [])
   const [selectedDate, setSelectedDate] = useState<string | undefined>()
   const [manualFetching, setManualFetching] = useState(false)
   const [previewStock, setPreviewStock] = useState<{
@@ -182,7 +181,7 @@ export function Dashboard() {
     name?: string
     alert?: AlertEvent
     /** 打开来源榜: 仅高亮来源榜的行 */
-    source?: PreviewSource
+    source?: DashboardPreviewSource
     /** 切股导航列表 (来自来源榜) */
     navList?: NavItem[]
   } | null>(null)
@@ -355,9 +354,10 @@ export function Dashboard() {
     hasDepth,
     sealedReady,
     isSealedDegrade,
+    hasExtensionRoute: path => extensionPaths.has(path),
     activeSymbol: source => (previewStock?.source === source ? previewStock.symbol : undefined),
     openStock: (source, symbol, name, navList) =>
-      setPreviewStock({ symbol, name, navList, source: source as PreviewSource }),
+      setPreviewStock({ symbol, name, navList, source }),
     openDimension: setDimensionTarget,
     openAlert: (event, navList) => {
       if (event.symbol) setPreviewStock({ symbol: event.symbol, name: event.name ?? undefined, alert: event, source: 'alert', navList })
@@ -509,9 +509,9 @@ export function Dashboard() {
       <DimensionMembersDialog
         target={dimensionTarget}
         onClose={() => setDimensionTarget(null)}
-        onStockClick={(symbol, name) => {
+        onStockClick={(symbol, name, navList) => {
           setDimensionTarget(null)
-          setPreviewStock({ symbol, name })
+          setPreviewStock({ symbol, name, navList })
         }}
       />
     </div>

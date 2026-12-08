@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import polars as pl
 import pytest
 
+from app.extensions import BACKEND_EXTENSION_API_VERSION, ExtCollectorContext, ExtensionContext
 from app.extensions.loader import current_extension_context
 from app.services import extension_minutes as mod
 
@@ -143,3 +144,34 @@ def test_context_exposes_only_injected_minute_capability(bridge):
     assert context.minute_reader is bridge.reader
     assert not hasattr(context, "app")
     assert not hasattr(context, "state")
+
+
+def test_legacy_context_defaults_keep_both_capabilities_optional(tmp_path):
+    context = ExtensionContext(BACKEND_EXTENSION_API_VERSION, tmp_path, object())
+    assert context.minute_reader is None
+    assert context.market is None
+
+
+def test_context_serves_minutes_and_collector_market_data_together(bridge):
+    names = {"159001.SZ": "测试ETF"}
+    bridge.repo.get_name_map = Mock(return_value=names)
+    data_dir = bridge.repo.store.data_dir
+    context = current_extension_context(
+        data_dir=data_dir, repository=bridge.repo, minute_reader=bridge.reader,
+    )
+    collector_context = ExtCollectorContext(
+        api_version=context.api_version, data_dir=data_dir,
+        target_date=date(2026, 12, 1), config_id="test.collector", market=context.market,
+    )
+
+    assert collector_context.market.get_name_map(["159001.SZ"]) == names
+    snapshot = context.minute_reader.read_minute("159001.SZ", date(2026, 12, 1))
+
+    assert snapshot.asset_type == "etf"
+    assert snapshot.frame.equals(bridge.frame)
+    bridge.repo.get_name_map.assert_called_once_with(["159001.SZ"])
+    bridge.fetch.assert_called_once_with(
+        "159001.SZ", date(2026, 12, 1), "etf", capset=bridge.capabilities.return_value,
+        raw_basis=True,
+    )
+    assert list(data_dir.rglob("*")) == []
