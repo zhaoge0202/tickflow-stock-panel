@@ -10,10 +10,11 @@ from typing import Optional
 import polars as pl
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from app.data_providers.base import ProviderRequestError
+from app.data_providers.capability_set import Cap
 from app.indicators.pipeline import compute_enriched
 from app.market_time import cn_today
 from app.services import index_sync, kline_sync, preferences, trading_day  # noqa: F401
-from app.tickflow.capabilities import Cap
 
 logger = logging.getLogger(__name__)
 
@@ -117,7 +118,7 @@ def get_index_minute(
             df = kline_sync.fetch_minute_single(
                 symbol, day, asset_type="index", capset=capset,
             )
-        except kline_sync.MinuteFetchError as e:
+        except (ProviderRequestError, kline_sync.MinuteFetchError) as e:
             raise HTTPException(status_code=502, detail=str(e)) from e
         with _index_minute_cache_lock:
             _index_minute_cache[cache_key] = (time.monotonic(), df)

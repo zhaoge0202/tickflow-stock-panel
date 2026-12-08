@@ -9,7 +9,7 @@
 
 /** 日K修正后的直接消费查询; SSE 与数据页共用, 不扩散到分钟和财务数据。 */
 export const DAILY_DATA_QUERY_PREFIXES = new Set([
-  'screener-cached', 'screener-kline-batch', 'market-snapshot', 'overview-market',
+  'screener-cached', 'screener-kline-batch', 'screener-trading-dates', 'market-snapshot', 'overview-market',
   'index-quotes', 'index-daily', 'watchlist-enriched', 'kline-batch', 'kline', 'kline-latest', 'stock-levels',
   'regime-history', 'regime-latest', 'regime-states', 'regime-coverage', 'regime-phases', 'regime-mainline',
 ])
@@ -27,6 +27,7 @@ export const EXT_DATA_QUERY_PREFIXES = new Set([
 ])
 
 const screenerCachedPrefix = ['screener-cached'] as const
+const candleEventKey = (enabled: boolean) => enabled ? ['events'] as const : [] as const
 
 export const QK = {
   engineJobsRoot: ['engine-jobs'] as const,
@@ -58,6 +59,7 @@ export const QK = {
   capabilityMatrix: ['capability-matrix'] as const,
   quoteStatus:    ['quote-status'] as const,
   quoteInterval:  ['quote-interval'] as const,
+  auctionStrategyWindow: ['auction-strategy-window'] as const,
   overviewMarket: (asOf?: string) => ['overview-market', asOf ?? 'latest'] as const,
   indexQuotes:    ['index-quotes'] as const,
 
@@ -66,7 +68,7 @@ export const QK = {
   watchlistGroups:      ['watchlist-groups'] as const,
   watchlistPrepare:     (symbols: string[]) => ['watchlist-prepare', symbols] as const,
   watchlistQuotes:      ['watchlist-quotes'] as const,
-  watchlistEnriched:    (ext?: string) => ['watchlist-enriched', ext ?? ''] as const,
+  watchlistEnriched:    (ext?: string, includeEvents = false) => ['watchlist-enriched', ext ?? '', ...candleEventKey(includeEvents)] as const,
   // 异动边缘总览 (开启监控时才查询, 参数为 min_closeness/limit)
   abnormalOverview:     (minCloseness: number, limit: number) => ['abnormal-overview', minCloseness, limit] as const,
   // 盘中异动信号聚合 (异动监控「盘中」tab)
@@ -77,18 +79,19 @@ export const QK = {
   // 当日最后一根蜡烛由 Watchlist 用 enriched 实时 OHLC 前端修补 (零额外请求)。
   // symbols 不进 key: 千只自选时 key 内嵌全量拼串 (12-17KB), 增删 1 只即换 key
   // 整批重拉且新旧两份共存; 数据按 symbol upsert 进单 key, 仅天数变化换 key。
-  watchlistKlineBatch:  (days: number) => ['kline-batch', days] as const,
+  watchlistKlineBatch:  (days: number, includeEvents = false) => ['kline-batch', days, ...candleEventKey(includeEvents)] as const,
   // 不用 watchlist- 前缀: 避免被 SSE quotes_updated 高频失效(expert 1s/pro 2s)
   // 导致每次都拉 TickFlow 触限流。分时图用固定 refetchInterval 刷新即可。
   // 同上不嵌 symbols: 单 key + 按 symbol 增量合并, 请求集合由视口收敛
   // (见 lib/minuteBatchIncremental.ts)。
-  minuteBatch:          () => ['minute-batch'] as const,
+  minuteBatch:          (date?: string) => date ? ['minute-batch', date] as const : ['minute-batch'] as const,
   // assetTypes 与请求参数 asset_types 必须一致地进键 (调用方传确定值):
   // 传 undefined 时请求不带该参数, 与显式 'stock' 是两个语义不同的查询, 不能共用缓存。
   instrumentSearch:     (q: string, assetTypes: string) => ['instrument-search', q, assetTypes] as const,
 
   // Screener
   screener:             ['screener'] as const,
+  screenerTradingDates: (assetType: 'stock' | 'etf') => ['screener-trading-dates', assetType] as const,
   screenerStrategies:   (assetType: string = 'stock', timeframe: '1d' | '1m' | 'all' = '1d') => ['screener-strategies', assetType, timeframe] as const,
   // 策略池 v2 (后端权威: 条目/分组/档案库), 排序是本地视图偏好不进 key
   strategyPool:         ['strategy-pool'] as const,
@@ -96,8 +99,11 @@ export const QK = {
                           ['strategies', assetType, timeframe, includeResearch] as const,
   screenerCachedPrefix,
   screenerCachedSummary: [...screenerCachedPrefix, 'summary'] as const,
-  screenerCachedResult: (strategyId: string, asOf?: string, ext?: string) => [...screenerCachedPrefix, 'strategy', strategyId, asOf ?? '', ext ?? ''] as const,
-  screenerCached:       (asOf?: string, ext?: string) => [...screenerCachedPrefix, 'all', asOf ?? '', ext ?? ''] as const,
+  screenerSummaryForDate: (asOf: string, taskId?: string) => [...screenerCachedPrefix, 'summary', asOf, taskId ?? ''] as const,
+  screenerCachedResult: (strategyId: string, asOf?: string, ext?: string, events = false) => [...screenerCachedPrefix, 'strategy', strategyId, asOf ?? '', ext ?? '', ...candleEventKey(events)] as const,
+  screenerCached:       (asOf?: string, ext?: string, events = false) => [...screenerCachedPrefix, 'all', asOf ?? '', ext ?? '', ...candleEventKey(events)] as const,
+  screenerKlineBatch:   (asOf: string, symbols: string, days: number, events: boolean) => ['screener-kline-batch', asOf, days, events, symbols] as const,
+  screenerDailyTail:    (asOf: string, symbols: string, events: boolean) => [...screenerCachedPrefix, 'daily-tail', asOf, events, symbols] as const,
   // 本地二开: 竞价确认/预选/回放与策略历史 (上游无对应 key, 保留本地能力)
   screenerAuctionConfirmation: (asOf?: string, tradeDate?: string, strategyIds?: string, ext?: string) =>
     ['screener-auction-confirmation', asOf ?? '', tradeDate ?? '', strategyIds ?? '', ext ?? ''] as const,
@@ -107,7 +113,6 @@ export const QK = {
     ['screener-auction-replay', asOf ?? '', tradeDate ?? '', strategyIds ?? '', asOfTs ?? 'live', mode ?? 'cache_replay'] as const,
   strategyHistory: (strategyId?: string, days: number = 180) =>
     ['strategy-history', strategyId ?? '', days] as const,
-  screenerKlineBatch:   (symbols: string) => ['screener-kline-batch', symbols] as const,
   marketSnapshot:       (asOf?: string | null, asOfTs?: number | 'live' | null) =>
                            ['market-snapshot', asOf ?? 'latest', asOfTs ?? 'latest'] as const,
   /** 扩展列迷你图: 列集 (含显示周期和天数) + 日期 + 标的集。 */

@@ -9,6 +9,8 @@ import pytest
 from fastapi import HTTPException
 
 from app.api import kline
+from app.data_providers.base import ProviderRequestError
+from app.market_time import CN_TZ
 
 
 class _FrozenDate(dt.date):
@@ -135,14 +137,15 @@ def test_get_minute_history_uses_complete_local_without_live_fetch(monkeypatch, 
     assert len(resp["rows"]) == 240
 
 
-def test_get_minute_reports_transient_provider_failure(monkeypatch, tmp_path):
+@pytest.mark.parametrize("error_type", [ProviderRequestError, kline.kline_sync.MinuteFetchError])
+def test_get_minute_reports_transient_provider_failure(monkeypatch, tmp_path, error_type):
     _freeze_today(monkeypatch)
     monkeypatch.setattr(kline, "_get_stock_info", lambda repo, symbol: {})
     monkeypatch.setattr(
         kline.kline_sync,
         "fetch_minute_single",
         lambda symbol, trade_date, asset_type="stock", **kwargs: (_ for _ in ()).throw(
-            kline.kline_sync.MinuteFetchError("TDX 分钟K请求失败，重试 3 次仍未恢复")
+            error_type("TDX 分钟K请求失败，重试 3 次仍未恢复")
         ),
     )
 
@@ -155,3 +158,22 @@ def test_get_minute_reports_transient_provider_failure(monkeypatch, tmp_path):
 
     assert exc_info.value.status_code == 502
     assert "重试 3 次" in str(exc_info.value.detail)
+
+
+@pytest.mark.parametrize("error_type", [ProviderRequestError, kline.kline_sync.MinuteFetchError])
+def test_get_minute_keeps_partial_local_rows_when_live_source_fails(monkeypatch, tmp_path, error_type):
+    _freeze_today(monkeypatch)
+    monkeypatch.setattr(kline, "cn_now", lambda: dt.datetime(2026, 7, 8, 10, 0, tzinfo=CN_TZ))
+    monkeypatch.setattr(kline, "_get_stock_info", lambda repo, symbol: {})
+    monkeypatch.setattr(kline, "in_continuous_session", lambda: True)
+    monkeypatch.setattr(
+        kline.kline_sync, "fetch_minute_single",
+        lambda *args, **kwargs: (_ for _ in ()).throw(error_type("分钟源暂不可用")),
+    )
+    local = _minute_df(dt.date(2026, 7, 8), 3, 7.30)
+    result = kline.get_minute(
+        _request(_Repo(local, tmp_path)), "000725.SZ", dt.date(2026, 7, 8), live=True,
+    )
+    assert result["source"] == "local_partial"
+    assert result["actual"] == 3
+    assert result["rows"][-1]["close"] == 7.30

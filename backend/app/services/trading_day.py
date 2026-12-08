@@ -36,8 +36,9 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from datetime import time as dt_time
+from functools import lru_cache
 from typing import Any
 
 from app.market_time import CN_TZ, cn_now
@@ -79,6 +80,32 @@ _CACHE = _Cache()
 # 云端 tickflow 探针熔断: 403 = 免费档无 batch 权限, 重试只会每 5 分钟再卡一次。
 # 熔断到当天结束 (monotonic 截止点, 0 表示未熔断)。
 _TF_DISABLED_UNTIL = 0.0
+
+
+@lru_cache(maxsize=1)
+def announced_weekday_closures() -> frozenset[date]:
+    """本机市场规则包公告的工作日休市日期，与回测共用沪市日历。"""
+    from tivelo_market_cn import presets
+
+    closures: set[date] = set()
+    covered_years: set[int] = set()
+    # 旧市场规则包可能尚未提供公告目录，历史选股仍可使用本地行情日期。
+    discover = getattr(presets, "installed_calendar_presets", None)
+    if discover is None:
+        return frozenset()
+    for preset in discover():
+        for year in preset.contents.years:
+            if year.venue_id != "XSHG" or year.year in covered_years:
+                continue
+            covered_years.add(year.year)  # 目录已按最新公告排序
+            for holiday in year.closures:
+                day = max(holiday.start, date(year.year, 1, 1))
+                end = min(holiday.end, date(year.year, 12, 31))
+                while day <= end:
+                    if day.weekday() < 5:
+                        closures.add(day)
+                    day += timedelta(days=1)
+    return frozenset(closures)
 
 
 def cached_verdict(now: datetime | None = None) -> bool | None:

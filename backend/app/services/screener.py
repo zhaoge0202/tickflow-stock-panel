@@ -19,8 +19,8 @@ from pathlib import Path
 import polars as pl
 
 from app.parquet import parquet_glob, scan_enriched_parquet
+from app.repository import KlineRepository
 from app.services.shared_work import WorkBusyError
-from app.tickflow.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,7 @@ def enriched_history_days(data_dir, asset_type: str = "stock", as_of: date | Non
     按 date=* 分区目录名计数 (目录列举 O(天数)), 不读 parquet 内容 —
     只做数据充足性提示, 不进入指标计算路径。
     """
-    from app.tickflow.repository import enriched_dirname
+    from app.repository import enriched_dirname
 
     root = Path(data_dir) / enriched_dirname(asset_type)
     if not root.exists():
@@ -235,7 +235,7 @@ class ScreenerService:
     def __init__(self, repo: KlineRepository, asset_type: str = "stock") -> None:
         self.repo = repo
         self.asset_type = asset_type
-        from app.tickflow.repository import enriched_dirname
+        from app.repository import enriched_dirname
         self._enriched_dirname = enriched_dirname(asset_type)
 
     @staticmethod
@@ -413,8 +413,8 @@ class ScreenerService:
         # 加载 warmup 历史 (目标日期前 ~120 天)
         enriched_dir = self.repo.store.data_dir / self._enriched_dirname
         start = target_date - timedelta(days=150)
-        # turnover_rate 是 enriched 存储列, 必须随行透传: 否则即时计算后该列
-        # 丢失, 自定义 SQL 用它做条件会 Binder Error 被吞成空结果 (#187)
+        # 换手率/连板是 enriched 存储列, 必须随行透传: 否则即时计算后该列
+        # 丢失, 自定义 SQL 用它做条件会 Binder Error 被吞成空结果 (#187/#622)
         read_cols = ["symbol", "date", "open", "high", "low", "close", "volume",
                      "amount", "auction_result_price", "auction_result_volume",
                      "auction_result_amount", "raw_close", "raw_high", "raw_low",
@@ -423,7 +423,7 @@ class ScreenerService:
                      "auction_trade_volume_delta", "auction_trade_volume_per_second",
                      "auction_trade_unmatched_ratio", "auction_trade_pressure_score",
                      "auction_trade_depth_imbalance", "auction_trade_spread_pct",
-                     "turnover_rate"]
+                     "turnover_rate", "consecutive_limit_ups", "consecutive_limit_downs"]
 
         try:
             lf = (
@@ -547,7 +547,7 @@ class ScreenerService:
         start = target_date - timedelta(days=min((compute_lookback + warmup) * 2, 180))
 
         enriched_dir = self.repo.store.data_dir / self._enriched_dirname
-        # 同 _compute_enriched_full: turnover_rate 存储列随行透传 (#187)
+        # 同 _compute_enriched_full: 换手率/连板存储列随行透传 (#187/#622)
         read_cols = ["symbol", "date", "open", "high", "low", "close", "volume",
                      "amount", "auction_result_price", "auction_result_volume",
                      "auction_result_amount", "raw_close", "raw_high", "raw_low",
@@ -556,7 +556,7 @@ class ScreenerService:
                      "auction_trade_volume_delta", "auction_trade_volume_per_second",
                      "auction_trade_unmatched_ratio", "auction_trade_pressure_score",
                      "auction_trade_depth_imbalance", "auction_trade_spread_pct",
-                     "turnover_rate"]
+                     "turnover_rate", "consecutive_limit_ups", "consecutive_limit_downs"]
 
         try:
             # 只扫 start..target_date 之间实际存在的日期分区, 避免 glob 全量历史
@@ -793,12 +793,7 @@ class ScreenerService:
         )
 
     def _load_minute_history(self, as_of: date, current: pl.DataFrame | None) -> pl.DataFrame:
-        """分钟策略数据源: 优先 as_of 当日分钟分区, 缺失时回退全市场最近分区。
-
-        只按日期直读单个分区文件 (get_minute_by_dates), 与全量 glob 扫描解耦,
-        内存只随当日分区大小 (~67万行) 走。标的池限定为 enriched 快照 universe;
-        分区与快照的日期差是允许的 (分钟分区可能比 enriched 更新, 行自带时间戳)。
-        """
+        """只读取策略日的分钟分区，与当日标的池和日线条件对齐。"""
         if self.asset_type != "stock":
             raise ValueError("分钟策略当前仅支持 A 股")
         symbols: list[str] = []
@@ -834,13 +829,7 @@ class ScreenerService:
         except Exception as exc:  # noqa: BLE001
             logger.debug("quote_ticks minute fallback skipped(%s): %s", as_of, exc)
         if df.is_empty():
-            fallback = self.repo.latest_minute_date_global()
-            if fallback is None:
-                raise ValueError(
-                    "无分钟K数据 — 请先在 数据→分钟K 完成同步, 或开启盘中增量刷新"
-                )
-            if fallback != as_of:
-                df = self.repo.get_minute_by_dates(symbols, [fallback])
+            raise ValueError(f"{as_of} 暂无分钟K数据，请在「数据 → 分钟K」中同步该交易日")
         return df
 
     def latest_date(self) -> date | None:

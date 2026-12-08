@@ -18,15 +18,16 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
 import polars as pl
 
 from app.config import settings
-from app.tickflow.capabilities import Cap, CapabilitySet
+from app.data_providers.capability_set import Cap, CapabilitySet
+from app.data_providers.rate_limits import chunked, resolve_limit
 from app.tickflow.client import get_client
-from app.tickflow.rate_limits import chunked, resolve_limit
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,17 @@ _REVISION = 0
 def revision() -> int:
     """自选/分组数据版本号, 每次写操作递增。"""
     return _REVISION
+
+
+@contextmanager
+def external_write():
+    """备份恢复与常规编辑共用写锁；替换成功后通知监控重新读取。"""
+    global _REVISION
+    with _LOCK:
+        yield
+        _REVISION += 1
+
+
 _MAX_GROUP_NAME_LENGTH = 24
 DEFAULT_GROUP_COLOR = "sky"
 GROUP_COLORS = frozenset({

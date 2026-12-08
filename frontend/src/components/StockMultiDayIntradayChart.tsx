@@ -77,10 +77,9 @@ export function StockMultiDayIntradayChart({
     mutationFn: () => api.syncMinuteSingle(symbol, days),
     onSuccess: async () => {
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: QK.klineMinuteRange(symbol, days) }),
-        queryClient.invalidateQueries({ queryKey: QK.klineMinute(symbol, '') }),
-        // 上游: 补齐后清空批量分时增量缓存 (invalidate 会保留旧数据参与合并, reset 才重算)
-        queryClient.resetQueries({ queryKey: QK.minuteBatch(), exact: true }),
+        queryClient.invalidateQueries({ queryKey: ['kline-minute-range', symbol] }),
+        queryClient.invalidateQueries({ queryKey: ['kline-minute', symbol] }),
+        queryClient.resetQueries({ queryKey: QK.minuteBatch() }),
       ])
     },
     onError: (e: Error) => {

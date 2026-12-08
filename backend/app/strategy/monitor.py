@@ -807,7 +807,9 @@ class MonitorRuleEngine:
         )
 
     def evaluate(self, df: pl.DataFrame, asset_type: str = "stock",
-                 reset_strategy_results: bool = True, *, include_strategies: bool = True) -> list[dict]:
+                 reset_strategy_results: bool = True,
+                 rule_types: frozenset[str] | None = None, *,
+                 include_strategies: bool = True) -> list[dict]:
         """行情更新后评估规则。
 
         按 asset_type 只评估匹配资产类型的规则; ETF 规则应传 ETF enriched 快照。
@@ -819,9 +821,13 @@ class MonitorRuleEngine:
             asset_type: 只评估该资产类型的规则 (默认 stock, 向后兼容)
             reset_strategy_results: 是否重置策略结果缓存 (多轮评估时仅首轮 True)
             include_strategies: False 仅跑轻规则, 不改策略结果, 供独立策略 worker 并行使用。
+            rule_types: 只评估这些类型的规则 (None=全部)。集合竞价窗口内传
+                frozenset({"strategy"}), 避免价格类规则拿竞价指示价触发。
         Returns:
             触发的 AlertEvent dict 列表 (含 ts/rule_id/source/type/symbol/...)
         """
+        # 轻规则轮与类型过滤共同决定是否准备/发布策略快照, 避免清掉独立 worker 的结果。
+        include_strategies = include_strategies and (rule_types is None or "strategy" in rule_types)
         if include_strategies:
             self._successful_strategy_runs.clear()
         if not self._rules or df.is_empty():
@@ -933,6 +939,8 @@ class MonitorRuleEngine:
             if rule.get("asset_type", "stock") != asset_type:
                 continue
             if not include_strategies and rule.get("type") == "strategy":
+                continue
+            if rule_types is not None and rule.get("type", "signal") not in rule_types:
                 continue
             if rule.get("type") in ("sector", "abnormal", "date"):
                 # 三者不走行情 DataFrame 评估, 各走 evaluate_sectors / evaluate_abnormal /

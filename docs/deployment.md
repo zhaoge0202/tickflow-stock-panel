@@ -10,6 +10,8 @@
 
 Docker 镜像工作流在推送到 `main`、推送 `v*` 标签或手动运行时构建多架构镜像（`linux/amd64`、`linux/arm64`）并发布到 GHCR。手动选择候选分支构建时会上传提交 SHA 对应的镜像标签。按目标版本选择镜像标签后即可直接拉取运行。[构建工作流](../.github/workflows/docker.yml)
 
+TdxQuant 随附的 Linux 行情库仅支持 x86_64。ARM64 主机需要使用这个数据源时，可在支持 amd64 仿真的 Docker 上给下方 `docker run` 加上 `--platform linux/amd64`，或在 Compose 的 `app` 服务下设置 `platform: linux/amd64`。宿主机也可以选用原生 x86_64 后端。
+
 ```bash
 # 先从 .env.example 复制出 .env，并设置 AUTH_PASSWORD
 docker run -d --name tsp -p 127.0.0.1:3018:3018 --env-file .env -e DATA_DIR=/app/data -v "${PWD}/data:/app/data" ghcr.io/shy3130/tick-stock-panel:latest
@@ -116,13 +118,15 @@ BACKEND_EXTRAS=legacy-cpu          # 兼容老 CPU
 
 ## 更新代码(已部署用户必读)
 
-升级到 0.4.3 时，先按[版本说明](./release-v0.4.3.md#升级与回滚)确认当前运行版本、数据目录和备份。
+升级到 0.4.4 前，请核对当前运行版本、数据目录和备份。[升级与回滚](./release-v0.4.4.md#升级与回滚)
 
 拉取新版本只需一条命令(Dev / Compose 本地构建用户):
 
 ```bash
 git pull
 ```
+
+`dev.sh` / `dev.ps1` 启动时会比对 `uv.lock`、`pyproject.toml`、`package.json`、`pnpm-lock.yaml` 与上次安装时的指纹，发现变化（例如拉取了带新依赖的版本）会自动重新执行 `uv sync --frozen` 和 `pnpm install`，不必手动删 `.venv` / `node_modules`。手动启动的用户仍需自行重新安装依赖。
 
 > 用方式 A 镜像直跑(无本地仓库)的用户:`docker pull ghcr.io/shy3130/tick-stock-panel:latest` 后删除旧容器重跑;compose 换 `image:` 的用户执行 `docker compose pull && docker compose up -d`。
 

@@ -7,8 +7,10 @@ from unittest.mock import MagicMock, patch
 
 import polars as pl
 import pytest
+from fastapi import HTTPException
 
 from app.api import indices
+from app.data_providers.base import ProviderRequestError
 
 
 @pytest.fixture(autouse=True)
@@ -61,3 +63,24 @@ def test_today_result_cached_within_ttl():
     assert second["rows"] == first["rows"]
     assert second["source"] == "live"
     indices._index_minute_cache.clear()
+
+
+@pytest.mark.parametrize("error_type", [ProviderRequestError, indices.kline_sync.MinuteFetchError])
+def test_provider_failure_is_reported_without_caching_empty_data(error_type):
+    """指数分钟不借用股票分区，源失败须明确返回502并允许下次重试。"""
+    request = _request()
+    day = indices.cn_today()
+    with (
+        patch.object(indices.kline_sync, "fetch_minute_single", side_effect=error_type("分钟源暂不可用")),
+        pytest.raises(HTTPException) as error,
+    ):
+        indices.get_index_minute(request, symbol="000001.SH", trade_date=day)
+    assert error.value.status_code == 502
+    assert "分钟源暂不可用" in error.value.detail
+    assert indices._index_minute_cache == {}
+
+    with patch.object(indices.kline_sync, "fetch_minute_single", return_value=_bars()) as fetch:
+        result = indices.get_index_minute(request, symbol="000001.SH", trade_date=day)
+    fetch.assert_called_once()
+    assert result["source"] == "live"
+    assert result["rows"][0]["close"] == 3000.0

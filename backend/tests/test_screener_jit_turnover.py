@@ -15,7 +15,9 @@ import polars as pl
 from app.services.screener import ScreenerService
 
 
-def _write_enriched(tmp_path, days: int, turnover_by_day: dict[str, float]) -> None:
+def _write_enriched(
+    tmp_path, days: int, turnover_by_day: dict[str, float], boards_by_day: dict[str, int] | None = None,
+) -> None:
     base = tmp_path / "kline_daily_enriched"
     base.mkdir(parents=True, exist_ok=True)
     start = date(2026, 9, 1) - timedelta(days=days)
@@ -37,8 +39,14 @@ def _write_enriched(tmp_path, days: int, turnover_by_day: dict[str, float]) -> N
                 "raw_high": [11.0, 21.0],
                 "raw_low": [9.0, 19.0],
                 "turnover_rate": [turnover_by_day.get(d.isoformat(), 1.0), 2.0],
-                "consecutive_limit_ups": [0, 0],
-                "consecutive_limit_downs": [0, 0],
+                "auction_result_price": [10.25, 20.25],
+                "auction_trade_pressure_score": [0.8, 0.2],
+                "consecutive_limit_ups": pl.Series(
+                    [(boards_by_day or {}).get(d.isoformat(), 0), 0], dtype=pl.UInt32
+                ),
+                "consecutive_limit_downs": pl.Series(
+                    [0, (boards_by_day or {}).get(d.isoformat(), 0)], dtype=pl.UInt32
+                ),
             }
         ).write_parquet(part / "part.parquet")
 
@@ -76,3 +84,39 @@ def test_custom_sql_can_filter_on_turnover_rate(tmp_path) -> None:
     result = svc.run(target, ["turnover_rate > 3"], limit=10)
     # 600000 (5.5) 命中; 000001 恒为 2.0 被过滤 — 条件真正生效而非空结果
     assert [r["symbol"] for r in result.rows] == ["600000.SH"]
+
+
+def test_historical_jit_frame_keeps_stored_board_counts(tmp_path) -> None:
+    """#622: 无 instruments 时连板/连跌存储列同样随行透传, 不得丢列。"""
+    target = date(2026, 9, 1)
+    _write_enriched(tmp_path, 30, {}, {target.isoformat(): 3})
+    svc = _service(tmp_path)
+
+    current = svc._load_enriched_for_date(target)
+    ScreenerService.clear_history_cache("stock")
+    history = svc._load_enriched_history(target, 5)
+
+    for df in (current, history):
+        rows = {
+            r["symbol"]: r
+            for r in df.filter(pl.col("date") == target).iter_rows(named=True)
+        }
+        assert rows["600000.SH"]["consecutive_limit_ups"] == 3
+        assert rows["000001.SZ"]["consecutive_limit_downs"] == 3
+
+
+def test_historical_jit_keeps_auction_features_with_turnover_and_board_counts(tmp_path) -> None:
+    """历史复盘新增连板列时，本地竞价特征仍须与原行情按行对齐。"""
+    target = date(2026, 9, 1)
+    _write_enriched(tmp_path, 30, {target.isoformat(): 5.5}, {target.isoformat(): 3})
+    svc = _service(tmp_path)
+    current = svc._load_enriched_for_date(target)
+    ScreenerService.clear_history_cache("stock")
+    history = svc._load_enriched_history(target, 5)
+
+    for frame in (current, history):
+        row = frame.filter((pl.col("date") == target) & (pl.col("symbol") == "600000.SH")).row(0, named=True)
+        assert row["turnover_rate"] == 5.5
+        assert row["consecutive_limit_ups"] == 3
+        assert row["auction_result_price"] == 10.25
+        assert row["auction_trade_pressure_score"] == 0.8

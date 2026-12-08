@@ -45,6 +45,53 @@ export interface ExtColumnDisplayConfig {
   chartDays?: number
 }
 
+/** 正/负/零三类值的符号模板。{n} 代表数值绝对值 (小数位由 decimals 控制)。
+ *
+ *  一次机制覆盖所有符号需求, 不必每加一种符号就加一个布尔开关:
+ *    {positive: "+{n}"}                    → +16 / -20 / 0
+ *    {positive: "↑{n}", negative: "↓{n}"}  → ↑5 / ↓3 / 0
+ *    {positive: "涨{n}", negative: "跌{n}"} → 涨5 / 跌3
+ *    {positive: "{n}↑", negative: "{n}↓"}  → 5↑ / 3↓
+ *    {zero: "持平"}                        → 16 / -20 / 持平
+ *  某一类留空 = 该类的默认写法 (正数原值、负数带负号、零为 0)。 */
+export interface ColumnNumberFormat {
+  positive?: string
+  negative?: string
+  zero?: string
+}
+
+/** 单元格显示规则 — 数值列通用（内置数值列 / 扩展数值列）。
+ *  先用表达式把原始值变换为显示值，再按显示值正负着色；两步各自可空。 */
+export interface ColumnDisplayRule {
+  /** 显示表达式，x 为原始值；留空=不变换。如 "-x" 把「当前−昨日」翻成「上升为正」 */
+  expression?: string
+  /** 着色: none=不着色; sign=显示值为正用涨色、为负用跌色; invert=反向 */
+  color?: 'none' | 'sign' | 'invert'
+  /** 小数位 0–6；缺省=整数不带小数、否则 2 位 */
+  decimals?: number
+  /** 符号模板 (推荐)。{n} 为绝对值，按正/负/零分别套用 */
+  format?: ColumnNumberFormat
+  /** @deprecated 用 format.positive = "+{n}" 代替；旧配置仍生效 */
+  plusSign?: boolean
+  /** @deprecated 用 format = {positive: "↑{n}", negative: "↓{n}"} 代替；旧配置仍生效 */
+  arrows?: boolean
+}
+
+/** 合成列引用项：模板 {别名} 处显示该列的值（沿用该列自己的显示规则与着色） */
+export interface ComputedColumnPart {
+  alias: string
+  columnId: string
+  /** 引用列 source 的快照：取值与排序不依赖引用列当前是否在列表里 */
+  source: ColumnSource
+}
+
+/** 合成列配置（仅 source.type === 'computed' 生效） */
+export interface ComputedColumnConfig {
+  parts: ComputedColumnPart[]
+  /** 模板：{别名} 处替换为引用列的显示值，其余文字原样输出，如 "{rank}({rank_change})" */
+  template: string
+}
+
 /** 日k列渲染配置（builtin: candle 列专用） */
 export interface CandleColumnConfig {
   /** 开启（显示蜡烛图）时单元格宽度 px */
@@ -59,6 +106,8 @@ export interface CandleColumnConfig {
   days?: number
   /** 日k底部量带; 默认 false。本列自管 — 与分时副图各自独立开关 */
   volume?: boolean
+  /** 使用个股详情的涨跌停、炸板和翘板实体色。 */
+  eventColors?: boolean
 }
 
 /** 日k列配置默认值（与改造前 MiniCandlestick 硬编码值一致） */
@@ -69,6 +118,7 @@ export const DEFAULT_CANDLE_CONFIG: Required<CandleColumnConfig> = {
   disabledHeight: 40,
   days: 12,
   volume: false,
+  eventColors: false,
 }
 
 /** 日k / 分时联动配置。唯一持久化位置：builtin:intraday 列的 intradayConfig.link。
@@ -234,6 +284,7 @@ export interface ResolvedCandleConfig {
   days: number
   /** c.volume === true 归一 (本列自管, 与日k独立) */
   volume: boolean
+  eventColors: boolean
 }
 
 /**
@@ -250,8 +301,9 @@ export function resolveCandleConfig(cfg: CandleColumnConfig | undefined, link?: 
     enabledHeight:  linkH ?? clampNum(c.enabledHeight, CANDLE_BOUNDS.enabledHeight, DEFAULT_CANDLE_CONFIG.enabledHeight),
     disabledWidth:  clampNum(c.disabledWidth,    CANDLE_BOUNDS.disabledWidth,   DEFAULT_CANDLE_CONFIG.disabledWidth),
     disabledHeight: clampNum(c.disabledHeight,   CANDLE_BOUNDS.disabledHeight,  DEFAULT_CANDLE_CONFIG.disabledHeight),
-    days:           clampNum(c.days,             CANDLE_BOUNDS.days,            DEFAULT_CANDLE_CONFIG.days),
+    days:           Math.trunc(clampNum(c.days, CANDLE_BOUNDS.days, DEFAULT_CANDLE_CONFIG.days)),
     volume:         c.volume === true,
+    eventColors:    c.eventColors === true,
   }
 }
 
@@ -270,6 +322,21 @@ export interface ColumnConfig {
   intradayConfig?: IntradayColumnConfig
   /** 信息条场景：是否单独占一行显示（仅 StockInfoBar 生效，表格场景忽略） */
   standalone?: boolean
+  /** 数值显示规则（表达式/着色），内置数值列与扩展数值列均可用 */
+  displayRule?: ColumnDisplayRule
+  /** 合成列配置（仅 source.type === 'computed'） */
+  computedConfig?: ComputedColumnConfig
+}
+
+/** 不承载单一数值的内置列：渲染为图表/标签/文本或需要页面上下文，不开放显示规则 */
+const NON_NUMERIC_BUILTIN_KEYS = new Set([
+  'symbol', 'strategies', 'score', 'signals', 'candle', 'intraday', 'added_at', 'action',
+])
+
+/** 该列是否可配置显示规则：扩展列（数字值才真正生效）或内置数值列 */
+export function supportsDisplayRule(col: Pick<ColumnConfig, 'source'>): boolean {
+  if (col.source.type === 'ext') return true
+  return col.source.type === 'builtin' && !NON_NUMERIC_BUILTIN_KEYS.has(col.source.key)
 }
 
 export interface ColumnGroup {
@@ -314,7 +381,8 @@ export function mergeColumns(
     const def = defaultMap.get(col.id)
     if (def) {
       // 内置列: label/source/align/pinned 以默认定义为准；visible 使用用户配置；
-      // 用户自定义的渲染配置（如日k的 candleConfig、分时的 intradayConfig、策略列的 extDisplay、信息条 standalone）需保留，否则刷新后丢失
+      // 用户自定义的渲染配置（如日k的 candleConfig、分时的 intradayConfig、策略列的 extDisplay、
+      // 信息条 standalone、数值列的 displayRule）需保留，否则刷新后丢失
       result.push({
         ...def,
         visible: col.visible,
@@ -322,7 +390,11 @@ export function mergeColumns(
         ...(col.intradayConfig ? { intradayConfig: col.intradayConfig } : {}),
         ...(col.extDisplay ? { extDisplay: col.extDisplay } : {}),
         ...(col.standalone ? { standalone: col.standalone } : {}),
+        ...(col.displayRule ? { displayRule: col.displayRule } : {}),
       })
+    } else if (col.source?.type === 'computed' && col.computedConfig) {
+      // 合成列: 用户自建、没有默认定义, 整列原样保留
+      result.push(col)
     } else if (col.source?.type === 'ext') {
       // ext 列: 保留用户配置，清理旧 label 中的括号后缀
       let extCol = col
@@ -395,9 +467,11 @@ export function refreshExtColumns(
  *
  *  规则:
  *  - 快照里有的列: 恢复它的显隐与全部列级配置 (candleConfig/intradayConfig/
- *    extDisplay/standalone), 并按快照顺序排列; pinned 列始终在前且不受快照影响。
+ *    extDisplay/standalone/displayRule, 合成列还有 computedConfig), 并按快照顺序排列;
+ *    pinned 列始终在前且不受快照影响。
  *  - 快照里没有的列 (保存快照之后才新增的内置列/扩展字段): visible=false 且清空
- *    配置 —— 不擅自打开用户没见过的新列。
+ *    配置 —— 不擅自打开用户没见过的新列。合成列的 computedConfig 是列的定义而非
+ *    样式, 快照里没有时也保留, 否则列还在却再也渲染不出来。
  *  - 快照为空/null: 返回 null, 调用方回退内置默认逻辑。
  */
 export function restoreColumnsFromBaseline(
@@ -408,7 +482,7 @@ export function restoreColumnsFromBaseline(
   const snapById = new Map(snapshot.map(c => [c.id, c]))
   const restored = current.map(c => {
     if (c.pinned) return c
-    const { candleConfig, intradayConfig, extDisplay, standalone, ...rest } = c
+    const { candleConfig, intradayConfig, extDisplay, standalone, displayRule, ...rest } = c
     const saved = snapById.get(c.id)
     if (!saved) return { ...rest, visible: false }
     return {
@@ -418,6 +492,8 @@ export function restoreColumnsFromBaseline(
       ...(saved.intradayConfig ? { intradayConfig: saved.intradayConfig } : {}),
       ...(saved.extDisplay ? { extDisplay: saved.extDisplay } : {}),
       ...(saved.standalone ? { standalone: saved.standalone } : {}),
+      ...(saved.displayRule ? { displayRule: saved.displayRule } : {}),
+      ...(saved.computedConfig ? { computedConfig: saved.computedConfig } : {}),
     }
   })
   const order = new Map(snapshot.map((c, i) => [c.id, i]))
@@ -433,18 +509,51 @@ export function restoreColumnsFromBaseline(
 /** 从列配置中提取 ext 列参数，用于后端 enriched 接口。
 
  *  日内多盘列配置了 snapshotAt 时追加 "@HH:MM[:SS]" 后缀:
- *  后端取该时刻或之前最近一盘的值 (缺省=末盘)。 */
+ *  后端取该时刻或之前最近一盘的值 (缺省=末盘)。
+ *  合成列引用的扩展字段同样计入: 引用列自己没显示时后端否则不会取数, 合成列只能显示 "—" */
 export function buildExtColumnsParam(columns: ColumnConfig[], extTables?: readonly ExtTableSchemaInfo[]): string {
-  return columns
-    .filter(c => c.visible && c.source.type === 'ext')
-    .map(c => {
-      const src = c.source as { type: 'ext'; configId: string; fieldName: string }
-      // 按日展示用最新值; 保留取盘时刻配置, 切回日内时恢复。
-      const granularity = c.extDisplay?.seriesGranularity ?? extTables?.find(t => t.id === src.configId)?.granularity
-      const at = granularity === 'daily' ? undefined : c.extDisplay?.snapshotAt?.trim()
-      return `${src.configId}.${src.fieldName}${at ? `@${at}` : ''}`
-    })
-    .join(',')
+  const paramOf = (c: ColumnConfig): string => {
+    const src = c.source as { type: 'ext'; configId: string; fieldName: string }
+    // 按日展示用最新值; 保留取盘时刻配置, 切回日内时恢复。
+    const granularity = c.extDisplay?.seriesGranularity ?? extTables?.find(t => t.id === src.configId)?.granularity
+    const at = granularity === 'daily' ? undefined : c.extDisplay?.snapshotAt?.trim()
+    return `${src.configId}.${src.fieldName}${at ? `@${at}` : ''}`
+  }
+
+  const params = columns.filter(c => c.visible && c.source.type === 'ext').map(paramOf)
+  const seen = new Set(params)
+  for (const c of columns) {
+    if (!c.visible || c.source.type !== 'computed' || !c.computedConfig) continue
+    for (const part of c.computedConfig.parts) {
+      if (part.source.type !== 'ext') continue
+      const refCol = columns.find(x => x.id === part.columnId)
+      const param = refCol ? paramOf(refCol) : `${part.source.configId}.${part.source.fieldName}`
+      if (!seen.has(param)) {
+        seen.add(param)
+        params.push(param)
+      }
+    }
+  }
+  return params.join(',')
+}
+
+/** 合成列的 id 前缀；source.key 取 id 去前缀后的短名 */
+export const COMPUTED_COLUMN_PREFIX = 'computed:'
+
+/** 新建一个空的合成列 (引用与模板在列配置面板里填)。
+ *  key 用递增序号保证同一次配置会话内不撞 id。 */
+export function createComputedColumn(existing: readonly ColumnConfig[], label = '合成列'): ColumnConfig {
+  const used = new Set(existing.map(c => c.id))
+  let n = existing.filter(c => c.source.type === 'computed').length + 1
+  while (used.has(`${COMPUTED_COLUMN_PREFIX}c${n}`)) n += 1
+  return {
+    id: `${COMPUTED_COLUMN_PREFIX}c${n}`,
+    source: { type: 'computed', key: `c${n}` },
+    label,
+    visible: true,
+    align: 'center',
+    computedConfig: { parts: [], template: '' },
+  }
 }
 
 /** 根据 ext schema 数据创建 ext 列配置。 */

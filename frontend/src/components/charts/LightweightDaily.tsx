@@ -6,6 +6,7 @@ import { CHART_COLORS as C, lineData, validDailyRows, type PlotSeries } from '@/
 import { fmtVolume, fmtPct, pricePrecision } from '@/lib/format'
 import { CHART_LAYOUT, plotPaneHeights } from '@/lib/chart-layout'
 import { useTheme, type Theme } from '@/lib/theme'
+import { EVENT_COLORS, eventBodyColor } from '@/lib/daily-candle-events'
 import { FinancialPlot } from './FinancialPlot'
 import type { AnnotationData } from './ChartAnnotations'
 import { indicatorPaneDrawings, indicatorPlotSeries, indicatorReadouts } from '@/lib/custom-chart-indicators'
@@ -32,34 +33,27 @@ const bollFields = [['boll_upper', '上轨', 'pink'], ['ma20', '中轨', 'orange
 const price = (v: number | null | undefined, digits = 2) => v != null && Number.isFinite(v)
   ? (Number(v.toFixed(digits)) === 0 ? 0 : v).toFixed(digits) : '—'
 const volume = (v: number | null | undefined) => v != null && Number.isFinite(v) && v >= 0 ? fmtVolume(v) : '—'
-const EVENT_COLORS = {
-  limit_up: { body: { dark: '#FACC15', light: '#CA8A04' }, label: { dark: '#FACC15', light: '#A16207' } },
-  limit_down: { body: { dark: '#22D3EE', light: '#0891B2' }, label: { dark: '#67E8F9', light: '#0E7490' } },
-  limit_down_recovery: { body: { dark: '#60A5FA', light: '#2563EB' }, bullBody: { dark: '#2DD4BF', light: '#0D9488' },
-    label: { dark: '#93C5FD', light: '#1D4ED8' }, bullLabel: { dark: '#5EEAD4', light: '#0F766E' } },
-  broken_limit_up: { body: { dark: '#8B5CF6', light: '#7C3AED' }, bullBody: { dark: '#E879F9', light: '#C026D3' },
-    label: { dark: '#A78BFA', light: '#7C3AED' } },
-} as const
 type EventMarker = ChartMarker & { event: NonNullable<ChartMarker['event']> }
 const isEvent = (marker: ChartMarker): marker is EventMarker => marker.event === 'limit_up' || marker.event === 'broken_limit_up' || marker.event === 'limit_down' || marker.event === 'limit_down_recovery'
 const EVENT_PRIORITY = { limit_down: 3, broken_limit_up: 2, limit_up: 1, limit_down_recovery: 0 } as const
-const eventBodyColor = (event: EventMarker, row: OHLC, theme: Theme) => (event.event === 'broken_limit_up' || event.event === 'limit_down_recovery') && row.close > row.open
-  ? EVENT_COLORS[event.event].bullBody[theme] : EVENT_COLORS[event.event].body[theme]
 const eventTextColor = (event: EventMarker, row: OHLC, theme: Theme) => event.event === 'limit_down_recovery'
   ? EVENT_COLORS.limit_down_recovery[row.close > row.open ? 'bullLabel' : 'label'][theme]
-  : event.event === 'limit_down' ? EVENT_COLORS.limit_down.label[theme] : eventBodyColor(event, row, theme)
+  : event.event === 'limit_down' ? EVENT_COLORS.limit_down.label[theme] : eventBodyColor(event.event, row, theme)
 
 export function LightweightDaily({ data, assetType, symbol = '', height = 480, activeIndicators = [], showMA = true, showInfoBar = true,
-  markers = [], ranges, priceLines, showMarkers = true, markerStyle = 'label', volumeCompare = { enabled: true, days: 1 }, addedDate,
+  markers = [], ranges, priceLines, showMarkers = true, markerStyle = 'label', volumeCompare = { enabled: true, days: 1 }, addedDate, strategyDate,
   linkedPrice, onDateClick, onPriceDoubleClick, visibleBars, stockInfo, customIndicatorValues, customVolumeCompare, alignedLayout = false, mainTimeAxis = false, reservedBottomSpace }: DailyChartProps) {
   const rows = useMemo(() => validDailyRows(data), [data])
+  const strategyIndex = useMemo(() => strategyDate ? rows.findIndex(row => row.date === strategyDate) : -1, [rows, strategyDate])
+  const markedDate = strategyIndex >= 0 ? strategyDate : undefined
+  const minimumInitialBars = strategyIndex >= 0 ? rows.length - Math.max(0, strategyIndex - 1) : undefined
   const precision = pricePrecision(assetType)
   const theme = useTheme()
   const color = (key: keyof typeof LINE_COLORS) => LINE_COLORS[key][theme]
   const volumeMAs = useMemo(() => ({ 5: volMaN(rows, 5), 10: volMaN(rows, 10) }), [rows])
   // 完整区间的截止日改变时重新适配，同一交易日的实时更新保留用户视口。
   const fitEnd = visibleBars === 'all' ? rows.at(-1)?.date ?? '' : ''
-  const scope = `${symbol}:${rows[0]?.date ?? ''}:${fitEnd}:${visibleBars ?? ''}:${ranges?.map(range => `${range.start}:${range.end}`).join(';') ?? ''}`
+  const scope = `${symbol}:${rows[0]?.date ?? ''}:${fitEnd}:${visibleBars ?? ''}:${markedDate ?? ''}:${ranges?.map(range => `${range.start}:${range.end}`).join(';') ?? ''}`
   const [hover, setHover] = useState<{ scope: string; time: string } | null>(null)
   const index = hover?.scope === scope ? rows.findIndex(d => d.date === hover.time) : -1
   const i = index >= 0 ? index : rows.length - 1
@@ -80,7 +74,7 @@ export function LightweightDaily({ data, assetType, symbol = '', height = 480, a
     const series: PlotSeries[] = [{ id: 'price', type: 'Candlestick', pane: 0, data: rows.map(r => {
       const event = showMarkers && markerStyle === 'candle' ? events.get(r.date) : undefined
       return { time: r.date, open: r.open, high: r.high, low: r.low, close: r.close,
-        ...(event ? { color: eventBodyColor(event, r, theme) } : {}),
+        ...(event ? { color: eventBodyColor(event.event, r, theme) } : {}),
       }
     }) }]
     const addLine = (id: string, values: ReturnType<typeof lineData>, color: string, pane = 0,
@@ -129,10 +123,17 @@ export function LightweightDaily({ data, assetType, symbol = '', height = 480, a
   const paneDrawings = useMemo(() => indicatorPaneDrawings(customIndicatorValues, 'daily', selected.length + 1), [customIndicatorValues, selected.length])
   const annotations = useMemo(() => {
     const addedRow = addedDate ? rows.filter(r => r.date <= addedDate).at(-1) : null
-    return { dates: rows.map(r => r.date), ranges, priceLines, drawings: paneDrawings[0],
-      verticals: addedRow ? [{ time: addedRow.date, label: '自选', color: '#3B82F6' }] : [],
+    const dates = rows.map(r => r.date)
+    const verticals = []
+    if (markedDate) {
+      const label = addedRow?.date === markedDate ? '策略日 · 自选' : '策略日'
+      verticals.push({ time: markedDate, label, color: C.purple })
     }
-  }, [rows, ranges, priceLines, addedDate, paneDrawings])
+    if (addedRow && addedRow.date !== markedDate) {
+      verticals.push({ time: addedRow.date, label: '自选', color: C.blue })
+    }
+    return { dates, ranges, priceLines, drawings: paneDrawings[0], verticals }
+  }, [rows, ranges, priceLines, addedDate, markedDate, paneDrawings])
   const volumeLabels = useMemo(() => selected.includes('vol') && volumeCompare.enabled ? rows.flatMap((row, idx) => {
     const ratio = volumeRatioAt(rows, idx, volumeCompare.days)
     return ratio == null ? [] : [{ time: row.date, value: row.volume ?? 0, text: `${ratio.toFixed(1)}x` }]
@@ -193,7 +194,7 @@ export function LightweightDaily({ data, assetType, symbol = '', height = 480, a
     </div>}
     <FinancialPlot scope={scope} series={model} height={plotHeight} reservedBottomSpace={reservedBottomSpace} paneHeights={paneHeights} pricePrecision={precision} lockPaneHeights={alignedLayout} mainTimeAxis={mainTimeAxis}
       markers={chartMarkers} annotations={annotations} volumeLabels={volumeLabels} paneLabels={paneLabels} paneTitles={paneTitles} paneReadouts={paneReadouts} paneDrawings={paneDrawings}
-      linkedPrice={linkedPrice} visibleBars={visibleBars} currentPrice={rows.at(-1)?.close}
+      linkedPrice={linkedPrice} visibleBars={visibleBars} minimumInitialBars={minimumInitialBars} currentPrice={rows.at(-1)?.close}
       onHover={time => setHover(time ? { scope, time } : null)} onSelect={onDateClick} onPriceDoubleClick={onPriceDoubleClick} />
   </div>
 }

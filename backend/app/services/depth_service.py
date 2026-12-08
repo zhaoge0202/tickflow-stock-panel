@@ -25,20 +25,20 @@ import math
 import os
 import threading
 import time
-from datetime import date, time as dt_time
-
-from app.market_time import cn_now, cn_today
+from datetime import date
+from datetime import time as dt_time
 from pathlib import Path
 
 import polars as pl
 
-from app.tickflow.capabilities import Cap
-from app.tickflow.rate_limits import (
+from app.data_providers.capability_set import Cap
+from app.data_providers.rate_limits import (
     apply_safety_rpm,
     chunked,
     resolve_limit,
     sleep_between_batches,
 )
+from app.market_time import cn_now, cn_today
 
 logger = logging.getLogger(__name__)
 
@@ -650,7 +650,7 @@ class DepthService:
             rpm = TDX_DEPTH_RPM
         else:
             capset = self._get_capset()
-            lim = capset.limits(__import__("app.tickflow.capabilities", fromlist=["Cap"]).Cap.DEPTH5_BATCH)
+            lim = capset.limits(Cap.DEPTH5_BATCH)
             batch_size = (lim.batch if lim and lim.batch else 100)
             rpm = (lim.rpm if lim and lim.rpm else 30)
 
@@ -734,9 +734,7 @@ class DepthService:
         TickFlow 档位无关; 反之路由到 TickFlow 但档位不足时, 插件声明不该算数。
         本轮修复前此处只查 capset, 导致「五档已切到插件但启动补跑被跳过」。
         """
-        from app.data_providers.capabilities import capability_gate
-        ok, _ = capability_gate("depth5")
-        return ok
+        return self._depth_source() is not None
 
     def _capability_label(self) -> str:
         """门禁日志标签: "五档盘口 ← fuyao" / "…(档位不足)", 便于判断该切哪个源。"""

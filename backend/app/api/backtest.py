@@ -92,7 +92,7 @@ class BacktestRequest(BaseModel):
     max_hold_days: int | None = None
     fees_pct: float = 0.0002
     slippage_bps: float = 5
-    matching: Literal["close_t", "open_t+1"] = "close_t"
+    matching: Literal["close_t", "open_t", "open_t+1"] = "close_t"
     asset_type: str = "stock"
 
 
@@ -356,8 +356,8 @@ class StrategyBacktestRequest(BaseModel):
     params: dict | None = None
     overrides: dict | None = None
     # matching 向后兼容; 显式传 entry_fill/exit_fill 时以二者为准。
-    matching: Literal["close_t", "open_t+1"] = "open_t+1"
-    entry_fill: Literal["close_t", "open_t+1"] | None = None
+    matching: Literal["close_t", "open_t", "open_t+1"] = "open_t+1"
+    entry_fill: Literal["close_t", "open_t", "open_t+1"] | None = None
     exit_fill: Literal["close_t", "open_t+1", "signal_next_minute"] | None = None
     fees_pct: float = 0.0002
     commission_pct: float | None = None
@@ -801,7 +801,7 @@ async def strategy_stream(
         # 分钟K精确回测: Pro+ 门控 + 数据范围检查
         if minute_fill:
             capset = request.app.state.capabilities
-            from app.tickflow.capabilities import Cap
+            from app.data_providers.capability_set import Cap
             if not capset.has(Cap.KLINE_MINUTE_BATCH):
                 _discard_unstarted_job(job)
                 yield f"event: error\ndata: {json.dumps({'message': '分钟K精确回测需要 Pro+ 权限 (kline.minute.batch)'}, ensure_ascii=False)}\n\n"

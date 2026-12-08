@@ -11,6 +11,7 @@ import { useMinuteBatchQuery } from '@/lib/useMinuteBatchQuery'
 import { useWatchlistDailyBatch } from '@/lib/useWatchlistDailyBatch'
 import { extendMinuteTail } from '@/lib/minuteTailExtend'
 import { extendDailyTail } from '@/lib/dailyTailExtend'
+import { useTheme, type Theme } from '@/lib/theme'
 import { useWatchlistPrepare } from '@/lib/useWatchlistPrepare'
 import { reuseUnchangedSeries, EMPTY_ROWS } from '@/lib/series-identity'
 import { QK } from '@/lib/queryKeys'
@@ -48,9 +49,10 @@ import { useTableSort } from '@/components/stock-table/useTableSort'
 import { MiniCandlestick } from '@/components/stock-table/MiniCandlestick'
 import { MiniIntraday, type MiniIntradayYMode } from '@/components/stock-table/MiniIntraday'
 import { boardLimitRate } from '@/lib/price-limit'
-import { boardTag, renderBuiltinDataCell } from '@/components/stock-table/primitives'
+import { boardTag, renderBuiltinDataCell, renderComputedCell } from '@/components/stock-table/primitives'
 import { getSignals, signalCls, getSortValue, getIntradaySortValue, UNSORTABLE_KEYS } from '@/lib/stock-table'
 import { resolveCandleConfig, resolveIntradayConfig, resolveChartLink } from '@/lib/list-columns'
+import { resolveDisplayValue, displayToneClass } from '@/lib/column-display'
 import { useAuctionConfig, useAuctionSeries } from '@/lib/intraday-auction'
 import { useQuoteStatus, useCapabilities, usePreferences } from '@/lib/useSharedQueries'
 import { useQuoteStreamStatus } from '@/lib/useQuoteStream'
@@ -113,6 +115,9 @@ function renderExtValue(
 ): React.ReactNode {
   if (val == null || Number.isNaN(val)) return <span className="text-muted">—</span>
   if (typeof val === 'number') {
+    // 列配置了显示规则 (表达式/着色): 按规则变换并着色, 优先于下方的数字格式
+    const ruled = resolveDisplayValue(val, col)
+    if (ruled) return <span className={`tabular-nums ${displayToneClass(ruled.tone)}`}>{ruled.text}</span>
     // 数字格式化: 千分位 + 单位换算 + 小数位(由列配置控制)
     const cfg = col.extDisplay
     const hasNumFmt = cfg?.thousandSeparator || (cfg?.unitConvert && cfg.unitConvert !== 'none')
@@ -502,6 +507,7 @@ function useCardColumnCount(): number {
 const StockCard = React.memo(function StockCard({
   r,
   candleRows,
+  eventTheme,
   showCandle,
   onPreview,
   onConfirmRemove,
@@ -520,6 +526,7 @@ const StockCard = React.memo(function StockCard({
 }: {
   r: any
   candleRows: KlineRow[]
+  eventTheme?: Theme
   showCandle: boolean
   onPreview: (symbol: string, name: string) => void
   onConfirmRemove: (symbol: string) => void
@@ -690,7 +697,7 @@ const StockCard = React.memo(function StockCard({
       {/* 迷你蜡烛图 */}
       {showCandle && candleRows.length > 0 && (
         <div className="border-t border-border/40 px-3 py-1.5">
-          <MiniCandlestick rows={candleRows} height={32} />
+          <MiniCandlestick rows={candleRows} height={32} eventTheme={eventTheme} />
         </div>
       )}
     </div>
@@ -705,6 +712,7 @@ function minuteScopeFor(rows: { symbol: string; asset_type?: string }[]): string
 // ===== 主页面 =====
 
 export function Watchlist() {
+  const theme = useTheme()
   const qc = useQueryClient()
   const [viewMode, setViewMode] = useState<'table' | 'card'>(() => {
     return (storage.watchlistView.get('table') as 'table' | 'card')
@@ -780,6 +788,8 @@ export function Watchlist() {
   const candleVolume = dailyKChartVisible && candleResolved.volume
 
   const dailyKVisible = candleColumnEnabled && dailyKChartVisible
+  const includeCandleEvents = dailyKVisible && !groupCardsOpen && candleResolved.eventColors
+  const eventTheme = includeCandleEvents ? theme : undefined
 
   // 分时列检测: 用户开启且列可见时才拉数据
   const intradayColumn = useMemo(() =>
@@ -788,10 +798,11 @@ export function Watchlist() {
   )
   // 分时列渲染配置（宽高, 来自列定制, 已钳制边界; 量带/高度受联动 link 影响）
   const intradayResolved = useMemo(() => resolveIntradayConfig(intradayColumn?.intradayConfig, chartLink), [intradayColumn, chartLink])
-  // 分时图依赖分钟K批量数据 (kline.minute.batch), 无数据时开了列也不拉
+  // 分时图支持分钟K批量 (kline.minute.batch) 或全量分钟 (intraday.universe) 本地落盘读
   const caps = useCapabilities()
   const hasMinuteBatch = !!caps.data?.capabilities?.['kline.minute.batch']
-  const intradayVisible = !!intradayColumn && hasMinuteBatch && intradayChartVisible
+  const hasFullMinute = !!caps.data?.capabilities?.['intraday.universe']
+  const intradayVisible = !!intradayColumn && (hasMinuteBatch || hasFullMinute) && intradayChartVisible
 
   // 计算可见列（列是否出现只由自定义列配置决定）
   const visibleColumns = useMemo(() => {
@@ -896,8 +907,9 @@ export function Watchlist() {
   // enriched 数据 — 传入 ext_columns 参数
   // SSE 是首选触发方式 (quotes_updated); 这里加页面级长轮询兜底, 避免 SSE 断线时停在旧行情。
   const enriched = useQuery({
-    queryKey: QK.watchlistEnriched(extColumnsParam),
-    queryFn: () => api.watchlistEnriched(extColumnsParam || undefined),
+    queryKey: QK.watchlistEnriched(extColumnsParam, includeCandleEvents),
+    queryFn: () => api.watchlistEnriched(extColumnsParam || undefined, includeCandleEvents),
+    placeholderData: (previous, query) => query?.queryKey[1] === extColumnsParam ? previous : undefined,
     enabled: (list.data?.symbols.length ?? 0) > 0,
     refetchInterval: watchlistRefreshInterval,
     refetchIntervalInBackground: false,
@@ -909,7 +921,7 @@ export function Watchlist() {
 
   // 批量日k数据 (天数由列配置决定; 分组卡片视图不展示蜡烛, 挂起请求)。
   // 增量补齐缺失标的见 useWatchlistDailyBatch (只请求缺口, 不整批重拉)。
-  const klineBatch = useWatchlistDailyBatch(symbols, candleDays, dailyKVisible && !groupCardsOpen)
+  const klineBatch = useWatchlistDailyBatch(symbols, candleDays, dailyKVisible && !groupCardsOpen, includeCandleEvents)
 
   // 当日蜡烛实时修补: 历史 K 线按 staleTime 周期拉取 (见 queryKeys 注释), 最后一根
   // 蜡烛用每 tick 刷新的 enriched 当日 OHLC 前端覆盖/追加, 蜡烛随实时行情跳动, 零额外请求。
@@ -924,11 +936,11 @@ export function Watchlist() {
       prevKlineSeriesRef.current = base
       return base
     }
-    const patched = extendDailyTail(base, liveRows, enriched.data?.dates)
+    const patched = extendDailyTail(base, liveRows, enriched.data?.dates, includeCandleEvents, candleDays)
     const merged = reuseUnchangedSeries(prevKlineSeriesRef.current, patched)
     prevKlineSeriesRef.current = merged
     return merged
-  }, [dailyKVisible, klineBatch.data, enriched.data])
+  }, [dailyKVisible, klineBatch.data, enriched.data, includeCandleEvents, candleDays])
 
   // 批量分时数据 (有分钟K批量能力时, 列可见才拉)
   // 刷新策略: 仅当实时行情运行 且 用户在实时监控设置里开启 minute_intraday_refresh 时
@@ -1432,6 +1444,7 @@ export function Watchlist() {
       key={r.symbol}
       r={r}
       candleRows={klineData[r.symbol] ?? EMPTY_KLINE}
+      eventTheme={eventTheme}
       showCandle={dailyKVisible}
       onPreview={handleCardPreview}
       onConfirmRemove={handleCardConfirmRemove}
@@ -1850,6 +1863,10 @@ export function Watchlist() {
                 return undefined
               }}
               renderCell={(r: any, col: ColumnConfig) => {
+                // 合成列: 按模板拼接引用列的显示值
+                if (col.source.type === 'computed') {
+                  return renderComputedCell(r, col, columns)
+                }
                 // ext 列
                 if (col.source.type === 'ext') {
                   return renderExtCell(r, col, expandedCells, handleToggleExpand, setDimensionTarget, extSeriesData)
@@ -1987,7 +2004,7 @@ export function Watchlist() {
                       className="pl-2 pr-3 py-1.5"
                       style={{ width: candleSize.width + 4, minWidth: candleSize.width + 4, maxWidth: candleSize.width + 4, height: candleSize.height }}
                     >
-                      <MiniCandlestick rows={klineData[r.symbol] ?? EMPTY_ROWS} width={candleSize.width} height={candleSize.height} volume={candleVolume} />
+                      <MiniCandlestick rows={klineData[r.symbol] ?? EMPTY_ROWS} width={candleSize.width} height={candleSize.height} volume={candleVolume} eventTheme={eventTheme} />
                     </td>
                   )
                 }

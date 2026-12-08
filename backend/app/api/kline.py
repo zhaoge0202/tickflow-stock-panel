@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import anyio
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
+from app.data_providers.base import ProviderRequestError
 from app.db_safe import is_valid_ext_ident
 from app.indicators.pipeline import compute_enriched
 from app.market_rules import (
@@ -28,6 +29,7 @@ from app.market_rules import (
 from app.market_time import cn_now, cn_today, in_continuous_session
 from app.parquet import parquet_glob
 from app.price_limits import (
+    DAILY_CANDLE_EVENT_COLUMNS,
     is_no_limit_day,
     is_risk_warning_name,
     parse_listing_date,
@@ -195,7 +197,7 @@ def _resolve_asset_type(repo, symbol: str) -> str:
 
 def _minute_allowed(capset) -> bool:
     """仅当前分钟数据源确实可用时开放分钟 K 接口。"""
-    from app.tickflow.capabilities import Cap
+    from app.data_providers.capability_set import Cap
     provider = kline_sync._selected_minute_provider_name()
     if provider == "tickflow":
         return capset.has(Cap.KLINE_MINUTE_BATCH)
@@ -720,8 +722,9 @@ def get_daily(
     if _needs_live_daily_fill(df, start):
         import polars as pl
 
+        from app.data_providers.capability_set import CapabilitySet
+
         from app.services import daily_bootstrap
-        from app.tickflow.capabilities import CapabilitySet
 
         capset = getattr(request.app.state, "capabilities", None) or CapabilitySet()
         try:
@@ -751,7 +754,7 @@ def get_daily(
             resp["quote_freshness"] = _daily_freshness(request, rows, end)
             return _gzip_payload(
                 request,
-                _attach_ext(resp, repo, symbol, ext_columns),
+                _attach_ext(resp, repo, symbol, ext_columns, end),
                 pref_key="daily_batch_compress",
             )
         if df.is_empty():
@@ -772,7 +775,7 @@ def get_daily(
     resp["quote_freshness"] = _daily_freshness(request, rows, end)
     return _gzip_payload(
         request,
-        _attach_ext(resp, repo, symbol, ext_columns),
+        _attach_ext(resp, repo, symbol, ext_columns, end),
         pref_key="daily_batch_compress",
     )
 
@@ -783,7 +786,7 @@ def _daily_freshness(request: Request, rows: list[dict], end: date) -> dict:
     return QuoteFreshness.for_request(request).describe(rows[-1] if rows else None, historical=end < cn_today())
 
 
-def _attach_ext(resp: dict, repo, symbol: str, ext_columns: Optional[str]) -> dict:
+def _attach_ext(resp: dict, repo, symbol: str, ext_columns: Optional[str], end: date | None = None) -> dict:
     """按 ext_columns 规格为单只股票 LEFT JOIN 扩展数据，平铺到 stock_info['ext']。
 
     key 形如 "{config_id}__{field_name}"，与自选列表 enriched 接口保持一致。
@@ -807,7 +810,7 @@ def _attach_ext(resp: dict, repo, symbol: str, ext_columns: Optional[str]) -> di
 
     try:
         from app.api.screener import _load_ext_value_maps
-        value_maps = _load_ext_value_maps(repo, ext_columns)
+        value_maps = _load_ext_value_maps(repo, ext_columns, as_of=str(end) if end and end < cn_today() else None)
     except Exception:  # noqa: BLE001
         value_maps = {}
 
@@ -895,9 +898,7 @@ def _latest_live_candle(
         if key in q and q[key] is not None:
             live_row[key] = q[key]
     # 当前价变化时同步替换异动判定字段；缺失/无涨跌停时显式清空，不能残留旧标记。
-    for key in ("raw_low", "raw_close", "limit_down_price", "signal_limit_down",
-                "signal_limit_down_recovery", "signal_limit_up", "signal_broken_limit_up",
-                "consecutive_limit_ups"):
+    for key in (*DAILY_CANDLE_EVENT_COLUMNS, "consecutive_limit_ups"):
         live_row[key] = q.get(key)
     return live_row
 
@@ -952,7 +953,8 @@ class DailyBatchRequest:
 def get_daily_batch(request: Request, body: dict):
     """批量获取多只股票最近 N 天日K (OHLCV)。
 
-    用于自选列表迷你蜡烛图等场景，只返回基础列，不返回全部 enriched 指标。
+    默认仅返回基础列。include_events=true 时股票行附带个股详情使用的异动判定字段。
+    as_of 指定截止日，默认北京今天。latest_only 仅读该日实时快照，适合修补末根。
     按交易日语义取「最近 N 根」: 停牌/断档股在窗口内凑不满时向更早窗口回补,
     跳过停牌空档取复牌前的 K, 而不是把迷你K截成只剩复牌后几根。
     """
@@ -963,7 +965,9 @@ def get_daily_batch(request: Request, body: dict):
     # 大自选整表直发会构造千只级响应 (百万行 dict 峰值); 前端已按视口/分块
     # 收敛, 上限挡住旧客户端或异常调用的一次性全量请求 (值可配置)。
     _reject_over_limit(symbols, "daily")
-    days = max(5, min(60, days))
+    if type(days) is not int:
+        raise HTTPException(status_code=422, detail="days 必须为整数")
+    days = max(1, min(60, days))
 
     repo = request.app.state.repo
     from datetime import timedelta
@@ -971,28 +975,55 @@ def get_daily_batch(request: Request, body: dict):
     symbols = [normalize_symbol(sym, repo) for sym in symbols]
     import polars as pl
 
-    # 窗口右端必须是北京今天: QuoteService 当日 flush 的分区日期是北京交易日。
-    # 美西主机整个 A 股交易时段、UTC 主机北京 00:00-08:00, date.today() 比北京早一天,
-    # 迷你蜡烛会把当日实时 K 排除在窗口外。
-    end = cn_today()
+    # 自选默认按北京今天查询，策略回看使用结果所属的交易日。
+    as_of = body.get("as_of")
+    if as_of is None:
+        end = cn_today()
+    else:
+        try:
+            end = date.fromisoformat(as_of)
+            if end.isoformat() != as_of:
+                raise ValueError
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=422, detail="as_of 必须是 YYYY-MM-DD 格式的日期") from None
     start = end - timedelta(days=days * 2)  # 多取一些确保交易日够
 
     cols = ["symbol", "date", "open", "high", "low", "close", "volume"]
+    stock_cols = [*cols, *DAILY_CANDLE_EVENT_COLUMNS] if body.get("include_events") is True else cols
 
     # 资产类型解析一次, 回补轮次复用: stock 走批量缓存; etf/index 逐只查独立存储
     # (数量少, 成本可忽略)
     sym_type = {s: _resolve_asset_type(repo, s) for s in symbols}
 
-    def _read_range(syms: list[str], s) -> pl.DataFrame:
-        stock_syms = [x for x in syms if sym_type.get(x, "stock") not in ("etf", "index")]
+    if body.get("latest_only") is True:
+        # 分钟策略的日 K 末根随行情刷新。按资产各取一次内存快照，不读历史分区。
+        latest: dict[str, pl.DataFrame] = {}
+        for asset in set(sym_type.values()):
+            subset = [symbol for symbol in symbols if sym_type[symbol] == asset]
+            if asset == "stock":
+                frame, frame_date = repo.get_enriched_latest(symbols=subset, end=end, refresh=False)
+            else:
+                frame, frame_date = repo.get_enriched_latest_asset(asset, refresh=False)
+            if frame_date != end or frame.is_empty():
+                continue
+            fields = stock_cols if asset == "stock" else cols
+            frame = frame.filter(pl.col("symbol").is_in(subset) & (pl.col("date") == end)).select(
+                col for col in fields if col in frame.columns
+            )
+            for part in frame.partition_by("symbol"):
+                latest[part["symbol"][0]] = part.tail(1)
+        return _gzip_raw(request, _batch_frames_json(latest, "date", "%Y-%m-%d"), pref_key="daily_batch_compress")
+
+    def _read_range(syms: list[str], s) -> dict[str, pl.DataFrame]:
+        stock_syms = [x for x in syms if sym_type[x] == "stock"]
         frames: list[pl.DataFrame] = []
         if stock_syms:
-            df_stock = repo.get_daily_batch(stock_syms, s, end, columns=cols)
+            df_stock = repo.get_daily_batch(stock_syms, s, end, columns=stock_cols)
             if not df_stock.is_empty():
                 frames.append(df_stock)
         for x in syms:
             asset = sym_type.get(x, "stock")
-            if asset not in ("etf", "index"):
+            if asset == "stock":
                 continue
             getter = getattr(repo, f"get_{asset}_daily", None)
             sub = (
@@ -1002,28 +1033,18 @@ def get_daily_batch(request: Request, body: dict):
             )
             if not sub.is_empty():
                 frames.append(sub)
-        if not frames:
-            return pl.DataFrame()
-        return pl.concat(frames, how="diagonal_relaxed")
-
-    def _tail_frames(df: pl.DataFrame) -> dict[str, pl.DataFrame]:
-        # 按 symbol 分组, 每只取最近 N 条。
-        # partition_by 一次切分, 避免 N 只自选时对同一批数据做 N 次全帧过滤。
-        # 全程持有帧不转 dict: 响应由 _batch_frames_json 直出 (见其 docstring)。
+        # 分资产保留各自的列，再按标的取最近 N 根，不给 ETF/指数补一整组空信号。
         out: dict[str, pl.DataFrame] = {}
-        if df.is_empty():
-            return out
-        for part in df.partition_by("symbol", maintain_order=True):
-            sub = part.sort("date").tail(days)
-            if not sub.is_empty():
+        for frame in frames:
+            for part in frame.filter(pl.col("date") <= end).partition_by("symbol", maintain_order=True):
+                sub = part.sort("date").tail(days)
                 out[sub["symbol"][0]] = sub
         return out
 
-    first_df = _read_range(list(symbols), start)
+    result = _read_range(list(symbols), start)
 
-    # ETF 本地无日K时实时补拉 (与 stock 路径的 batch 缓存对称; 不落库)
-    present = set(first_df["symbol"].cast(pl.Utf8).to_list()) if not first_df.is_empty() else set()
-    missing_etfs = [s for s in symbols if sym_type.get(s) == "etf" and s not in present]
+    # ETF 本地无日K时保留定向补拉, 不落库且不污染其他资产列。
+    missing_etfs = [s for s in symbols if sym_type.get(s) == "etf" and s not in result]
     if missing_etfs:
         try:
             live_etf_df = kline_sync.sync_daily_batch(missing_etfs, count=days + 30)
@@ -1032,14 +1053,12 @@ def get_daily_batch(request: Request, body: dict):
             live_etf_df = pl.DataFrame()
         if not live_etf_df.is_empty():
             keep = [c for c in cols if c in live_etf_df.columns]
-            extra = live_etf_df.select(keep).filter(pl.col("symbol").is_in(missing_etfs))
-            first_df = (
-                extra
-                if first_df.is_empty()
-                else pl.concat([first_df, extra], how="diagonal_relaxed")
+            extra = live_etf_df.select(keep).filter(
+                pl.col("symbol").is_in(missing_etfs) & (pl.col("date") <= end)
             )
-
-    result = _tail_frames(first_df)
+            for part in extra.partition_by("symbol", maintain_order=True):
+                sub = part.sort("date").tail(days)
+                result[sub["symbol"][0]] = sub
 
     # 停牌回补: 首段窗口是「自然日×2 ≈ 交易日」启发式, 默认窗口内每个交易日都有行情;
     # 停牌股在窗口内交易日不足, tail(days) 只封顶不回补, 迷你K会只剩复牌后几根。
@@ -1051,7 +1070,7 @@ def get_daily_batch(request: Request, body: dict):
     for pad in (120, 480):
         if not backlog:
             break
-        wider = _tail_frames(_read_range(sorted(backlog), start - timedelta(days=pad)))
+        wider = _read_range(sorted(backlog), start - timedelta(days=pad))
         still: set[str] = set()
         for sym in backlog:
             w = wider.get(sym)
@@ -1084,7 +1103,7 @@ def get_minute_batch(request: Request, body: dict):
 
     import polars as pl
 
-    from app.tickflow.capabilities import Cap
+    from app.data_providers.capability_set import Cap
 
     symbols: list[str] = body.get("symbols", [])
     trade_date_str: str | None = body.get("date")
@@ -1115,9 +1134,12 @@ def get_minute_batch(request: Request, body: dict):
     capset = request.app.state.capabilities
 
     # 权限守卫: 分钟K批量补拉是 Pro+ 能力; 但本地读不消耗 provider 配额 ——
-    # 全量分钟服务健康 (正持续写本地分区) 时放行, 避免"数据在盘上却 403"。
-    # is_healthy() 纯内存 O(1), 不加热路径成本。
-    if not capset.has(Cap.KLINE_MINUTE_BATCH):
+    # 具备全量分钟能力 (intraday.universe) 或全量分钟服务健康时放行本地读,
+    # 避免"只有全量分钟 / 数据在盘上却在午休、盘后或上游抖动时 403"。
+    # 无 kline.minute.batch 时下方 _pull 会直接跳过实时补拉, 只返回本地分区。
+    has_minute_batch = capset.has(Cap.KLINE_MINUTE_BATCH)
+    has_full_minute = capset.has(Cap.INTRADAY_UNIVERSE)
+    if not has_minute_batch and not has_full_minute:
         svc = getattr(request.app.state, "minute_refresh", None)
         if svc is None or not svc.is_healthy():
             raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (kline.minute.batch)")
@@ -1255,7 +1277,7 @@ def get_minute_batch(request: Request, body: dict):
     # 按 asset_type 拆分调用 (自定义源 / TickFlow 路由均依赖 asset_type 正确传递)。
     day_start = datetime(trade_date.year, trade_date.month, trade_date.day, 9, 25, 0)
     session_end = datetime(trade_date.year, trade_date.month, trade_date.day, 15, 5, 0)
-    from app.tickflow.rate_limits import resolve_limit
+    from app.data_providers.rate_limits import resolve_limit
 
     # 与盘后同步 (kline_sync.sync_and_persist_minute) 同用 resolve_limit (×0.8 安全
     # 系数): 此前裸 limits().rpm=60 与盘后解析出的 48 分属两个互不感知的 rpm 桶,
@@ -1264,15 +1286,22 @@ def get_minute_batch(request: Request, body: dict):
     live_map: dict[str, pl.DataFrame] = {}
 
     def _pull(asset: str, sym_list: list[str], start: datetime) -> None:
-        if not sym_list:
+        # 仅当具备 kline.minute.batch 能力时才走实时补拉; 只有全量分钟 (intraday.universe)
+        # 时只读本地已落盘分区, 缺口由后台全量分钟修复轮补齐, 不越权调用分钟K批量接口。
+        if not sym_list or not has_minute_batch:
             return
         raw_basis = minute_adjust.minute_basis_is_raw(repo.store.data_dir)
         from app.services.minute_shared_pull import pull
 
         qs = getattr(request.app.state, "quote_service", None)
-        df_live = pull(repo, sym_list, asset_type=asset, start=start, end=session_end,
-                       batch_size=lim.batch, rpm=lim.rpm, raw_basis=raw_basis,
-                       on_updated=qs.notify_data_updated if qs else None)
+        try:
+            df_live = pull(repo, sym_list, asset_type=asset, start=start, end=session_end,
+                           batch_size=lim.batch, rpm=lim.rpm, raw_basis=raw_basis,
+                           on_updated=qs.notify_data_updated if qs else None)
+        except ProviderRequestError as exc:
+            # 上游断网/超时不应击穿下方 truncated 本地快照兜底, 避免前端轮询反复 502 弹窗。
+            logger.warning("minute-batch 实时补拉失败(%s, %d只), 降级返回本地快照: %s", asset, len(sym_list), exc)
+            return
         if df_live.is_empty():
             return
         if raw_basis:
@@ -1549,13 +1578,17 @@ def get_minute(
     )
 
     if live and trade_date == cn_today() and in_continuous_session():
-        # 详情分时轮询: 当日盘中实时拉取最新一根K, 不落盘; 拉空(源侧延迟/
-        # 时段边界)则落回下方本地优先路径。
-        live_df = _fetch_minute_or_502(
-            symbol, trade_date, asset_type=asset_type, capset=capset,
-            raw_basis=raw_basis,
-        )
-        if not live_df.is_empty():
+        # 详情分时轮询: 当日盘中实时拉取最新一根K, 不落盘; 拉空或源失败(断网/
+        # 时段边界/无单股分钟能力)则落回下方本地优先路径。
+        try:
+            live_df = kline_sync.fetch_minute_single(
+                symbol, trade_date, asset_type=asset_type, capset=capset,
+                raw_basis=raw_basis,
+            )
+        except (ProviderRequestError, kline_sync.MinuteFetchError) as exc:
+            logger.warning("get_minute(%s, %s) 盘中实时拉取失败, 降级读本地: %s", symbol, trade_date, exc)
+            live_df = None
+        if live_df is not None and not live_df.is_empty():
             if raw_basis:
                 live_df = minute_adjust.apply_minute_adjustment(
                     live_df, repo.store.data_dir, asset_type,
@@ -1627,20 +1660,43 @@ def get_minute(
         )
 
     # 本地无数据 (或当日盘中数据落后) → 从当前有效分钟源实时拉取
-    live_df = _fetch_minute_or_502(
-        symbol, trade_date, asset_type=asset_type, capset=capset,
-        raw_basis=raw_basis,
-    )
-    if raw_basis and not live_df.is_empty():
+    try:
+        live_df = kline_sync.fetch_minute_single(
+            symbol, trade_date, asset_type=asset_type, capset=capset,
+            raw_basis=raw_basis,
+        )
+    except (ProviderRequestError, kline_sync.MinuteFetchError) as exc:
+        logger.warning("get_minute(%s, %s) 补拉失败, 降级返回本地数据: %s", symbol, trade_date, exc)
+        if df.is_empty():
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        live_df = None
+    has_live = live_df is not None and not live_df.is_empty()
+    if raw_basis and has_live:
         live_df = minute_adjust.apply_minute_adjustment(
             live_df, repo.store.data_dir, asset_type,
+        )
+    # 实时补拉为空或失败 (如只有全量分钟权限无单股分钟权限, 或上游断网), 且本地已有
+    # 部分当日数据 → 保留本地行返回 local_partial, 避免分时图变空白并停止轮询。
+    if not has_live and not df.is_empty():
+        return _gzip_payload(
+            request,
+            {
+                "symbol": symbol, "name": stock_name, "stock_info": stock_info,
+                "date": str(trade_date), "rows": df.to_dicts(),
+                "source": "local_partial",
+                "expected": expected, "actual": len(df),
+                "asset_type": asset_type,
+                "price_limit": price_limit,
+                "prev_close": prev_close,
+            },
+            pref_key="minute_batch_compress",
         )
     return _gzip_payload(
         request,
         {
             "symbol": symbol, "name": stock_name, "stock_info": stock_info,
-            "date": str(trade_date), "rows": live_df.to_dicts(),
-            "source": "live" if not live_df.is_empty() else "none",
+            "date": str(trade_date), "rows": live_df.to_dicts() if has_live else [],
+            "source": "live" if has_live else "none",
             "asset_type": asset_type,
             "price_limit": price_limit,
             "prev_close": prev_close,
@@ -1663,7 +1719,7 @@ def _fetch_minute_or_502(
             symbol, trade_date, asset_type=asset_type, capset=capset,
             raw_basis=raw_basis,
         )
-    except kline_sync.MinuteFetchError as e:
+    except (ProviderRequestError, kline_sync.MinuteFetchError) as e:
         raise HTTPException(status_code=502, detail=str(e)) from e
 
 
@@ -2288,7 +2344,7 @@ async def extend_history(request: Request):
         repo = request.app.state.repo
         capset = request.app.state.capabilities
 
-        from app.tickflow.capabilities import Cap
+        from app.data_providers.capability_set import Cap
         if not capset.has(Cap.KLINE_DAILY_BATCH):
             raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (batch K-line)")
 
@@ -2375,7 +2431,7 @@ async def repair_daily(request: Request):
         repo = request.app.state.repo
         capset = request.app.state.capabilities
 
-        from app.tickflow.capabilities import Cap
+        from app.data_providers.capability_set import Cap
         if not capset.has(Cap.KLINE_DAILY_BATCH):
             raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (batch K-line)")
 

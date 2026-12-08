@@ -20,7 +20,7 @@ from tivelo_backtest.research.matrix import build_market_matrix
 
 from app.config import settings
 from app.parquet import parquet_glob, scan_enriched_parquet
-from app.tickflow.repository import KlineRepository
+from app.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ class BacktestConfig:
     fees_pct: float = 0.0002                 # 万二佣金
     slippage_bps: float = 5                  # 5 bps
     # 撮合
-    matching: Literal["close_t", "open_t+1"] = "close_t"
+    matching: Literal["close_t", "open_t", "open_t+1"] = "close_t"
     rsi_oversold_threshold: float = 30
     rsi_overbought_threshold: float = 70
     asset_type: str = "stock"
@@ -91,7 +91,7 @@ class BacktestService:
     ) -> pl.DataFrame:
         """读取指定资产的日 K，预热指标后裁回请求区间。"""
         try:
-            from app.tickflow.repository import enriched_dirname
+            from app.repository import enriched_dirname
             enriched_glob = parquet_glob(self.repo.store.data_dir / enriched_dirname(asset_type))
             # 指标 warmup (#201): MA/MACD/RSI/BOLL 需要区间前的历史窗口,
             # 直接按 [start,end] 过滤后 compute_all 会让区间头部的指标失真。

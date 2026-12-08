@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from app.data_providers.capability_set import Cap
 from app.services import ai_reports
 from app.services.financial_analyzer import analyze_financials_stream
 from app.services.financial_sync import (
@@ -16,7 +17,6 @@ from app.services.financial_sync import (
     get_financial_df,
 )
 from app.services.ndjson_heartbeat import with_heartbeat
-from app.tickflow.capabilities import Cap
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +34,7 @@ def _financial_allowed(capset) -> bool:
 def _require_financial(capset) -> None:
     """_require_financial(capset) 的 custom 感知版本。"""
     if not _financial_allowed(capset):
-        from app.tickflow.capabilities import CapabilityDenied
+        from app.data_providers.capability_set import CapabilityDenied
         raise CapabilityDenied(Cap.FINANCIAL)
 
 
