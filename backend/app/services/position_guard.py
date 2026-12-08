@@ -7,7 +7,9 @@
 
   1. 止损: 现价 <= 信号价 * (1 - 5%)
   2. 破位: 现价 < MA5 * 0.998 (入场当天不判, 避免自己刚买就报破位)
-  3. 落袋: 现价 >= 信号价 * (1 + 2.5%) —— 日内浮盈提醒, 每天最多一次
+  3. 落袋: 现价 >= 信号价 * (1 + 2.5%) —— 持仓浮盈提醒, 每天最多一次
+
+止损、破位和落袋均遵守 A 股 T+1: 入场日不发出场提醒, 次一交易日开始评估。
 
 状态落在 data/user_data/position_guard.json, 进程重启不丢; 首次运行会从
 alerts.jsonl 回填最近 7 天的买入信号, 因此「加功能之前买的票」也能被守护。
@@ -24,7 +26,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 STOP_PCT = -0.05          # 相对信号价
-TAKE_PROFIT_PCT = 0.025   # 相对信号价, 日内落袋提醒
+TAKE_PROFIT_PCT = 0.025   # 相对信号价, 持仓浮盈提醒
 MA5_BREAK_TOL = 0.998     # 现价 < MA5*容差 视为破位
 TRACK_DAYS = 10           # 自然日: 超过即停止跟踪 (约 7 个交易日)
 BOOTSTRAP_DAYS = 2        # 首次运行回填的告警天数 (昨天+今天, 更早的已无出场意义)
@@ -224,7 +226,7 @@ def _event(
         severity = "warning"
         etype = "guardian_ma5"
     else:
-        headline = f"日内浮盈 {pnl * 100:+.1f}%（现价 {price:.2f}，信号价 {entry:.2f}），建议落袋"
+        headline = f"持仓浮盈 {pnl * 100:+.1f}%（现价 {price:.2f}，信号价 {entry:.2f}），建议落袋"
         severity = "info"
         etype = "guardian_tp"
     return {
@@ -292,6 +294,12 @@ def evaluate(data_dir: Path, frame, now: datetime | None = None) -> list[dict]:
             if not price or price <= 0:
                 keep.append(pos)
                 continue
+
+            # A 股 T+1: 当日买入不可卖出, 入场日不发任何出场提醒。
+            if age_days < 1:
+                keep.append(pos)
+                continue
+
             entry = float(pos["entry_price"])
             ma5 = row.get("ma5")
             try:

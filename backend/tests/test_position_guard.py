@@ -72,6 +72,15 @@ def test_take_profit_hint(tmp_path):
     events = position_guard.evaluate(tmp_path, _frame("002272.SZ", 10.3, 9.9))
     assert [e["type"] for e in events] == ["guardian_tp"]
     assert "落袋" in events[0]["message"]
+    assert "持仓浮盈" in events[0]["message"]
+
+
+def test_exit_hints_skip_entry_day(tmp_path):
+    """A 股 T+1: 入场日即使触发阈值, 也不发出场提醒。"""
+    _register(tmp_path, 10.0, days_ago=0)
+    frame = _frame("002272.SZ", 10.5, 10.1)
+    assert position_guard.evaluate(tmp_path, frame) == []
+    assert position_guard.list_positions(tmp_path)[0]["status"] == "open"
 
 
 def test_state_survives_process_restart(tmp_path):
