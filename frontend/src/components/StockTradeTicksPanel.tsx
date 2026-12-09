@@ -182,7 +182,7 @@ export function StockTradeTicksPanel({ symbol, date }: Props) {
         </div>
       </div>
 
-      <div className="h-[220px] overflow-auto rounded-btn border border-border/60">
+      <div className="h-[220px] overflow-auto rounded-btn border border-border/60 bg-base">
         <table className="w-full table-fixed text-xs">
           <thead className="sticky top-0 z-10 bg-base">
             <tr className="border-b border-border text-[10px] uppercase tracking-wider text-muted">
