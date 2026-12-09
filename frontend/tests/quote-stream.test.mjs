@@ -1,8 +1,13 @@
+import { createRequire } from 'node:module'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { test } from 'vitest'
+
+const require = createRequire(import.meta.url)
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
-const path = require('node:path')
 const vm = require('node:vm')
-const { test } = require('node:test')
 const ts = require('typescript')
 const { QueryClient } = require('@tanstack/react-query')
 
@@ -26,18 +31,37 @@ function harness(enabled = true, pages) {
       useSyncExternalStore: (_subscribe, get) => get(),
     },
     '@tanstack/react-query': { useQueryClient: () => client },
+    './useDataVersions': { useDataVersions() {} },
     './queryKeys': keys,
+    './quote-focus': {
+      setFocusSymbol() {},
+      clearFocusSymbol() {},
+      focusSymbols: () => [],
+    },
     './kline': {},
     './useQueryConfig': { getQueryConfig: () => ({ sse: { reconnectDelay: 5000 } }) },
     '@/components/Toast': { toast() {} },
     '@/components/AlertToast': { pushAlertToasts() {} },
     './reviewStore': { feedReviewEvent() {} },
+    './refreshPolicy': {
+      createRevisionTracker: () => ({ accept: () => true }),
+      retryDelay: () => 5000,
+    },
     // watchlist-enriched 的 5s 节流由 src/lib/enrichedInvalidateThrottle.test.ts 覆盖;
     // 这里只断言「哪些 key 该失效」, 直通实现避免节流窗口吞掉触发。
     './enrichedInvalidateThrottle': {
       createEnrichedThrottler: () => ({ fire: fn => fn(), cancel() {} }),
     },
-  }, { EventSource, setTimeout: fn => { reconnect = fn }, clearTimeout() {} })
+  }, {
+    EventSource,
+    document: {
+      visibilityState: 'visible',
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    setTimeout: fn => { reconnect = fn },
+    clearTimeout() {},
+  })
   hook.useQuoteStream(enabled, pages)
   return { client, hook, streams, reconnect: () => reconnect(), close: () => { cleanup(); client.clear() } }
 }
@@ -76,7 +100,10 @@ test('短于兜底轮询的断线重连会补拉告警、决策与后验收益',
 test('连接补拉与行情事件都遵守页面刷新配置，告警补拉不受行情开关影响', () => {
   const h = harness(true, { watchlist: false, 'market-snapshot': false })
   const keys = [['watchlist-enriched'], ['market-snapshot', 'latest', 'latest'], ['quote-status'], ['market-breadth']]
-  for (const trigger of [() => h.streams[0].onopen(), () => h.streams[0].listeners.quotes_updated()]) {
+  for (const trigger of [
+    () => h.streams[0].onopen(),
+    () => h.streams[0].listeners.quotes_updated({ data: '{}' }),
+  ]) {
     seed(h.client, keys)
     trigger()
     assert.equal(h.client.getQueryState(keys[0]).isInvalidated, false)

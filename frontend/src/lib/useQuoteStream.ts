@@ -178,29 +178,23 @@ export function useQuoteStream(
       }
     }
 
-    // 根据用户页面配置过滤 invalidation (无配置时全部刷新, 向后兼容)
-    const invalidateQuoteQueries = () => {
-      // 实时行情未开启时不处理行情刷新
-      if (!enabledRef.current) return
+    // 所有 SSE 刷新入口共用页面开关语义, 包括旧版 watchlist 总开关。
+    const isPrefixEnabled = (prefix: string) => {
       const pages = pagesRef.current
-      if (!pages) {
-        invalidatePrefixes(SSE_INVALIDATE_PREFIXES)
-        return
-      }
-      // 只 invalidate 开启的页面对应的 prefix
-      const activePrefixes = SSE_INVALIDATE_PREFIXES.filter((p) => {
-        // 'quote-status' 始终刷新 (全局状态)
-        if (p === 'quote-status') return true
-        // 兼容旧配置: 'watchlist' 拆成两个精确前缀后, 未单独设置时沿用旧 'watchlist' 开关
-        if (
-          (p === 'watchlist-quotes' || p === 'watchlist-enriched') &&
-          pages[p] === undefined
-        ) {
-          return pages['watchlist'] !== false
-        }
-        return pages[p] !== false
-      })
-      invalidatePrefixes(activePrefixes)
+      if (!pages) return true
+      // quote-status 是全局状态; 旧版 watchlist 开关仍控制拆分后的两个前缀。
+      if (prefix === 'quote-status') return true
+      if (
+        (prefix === 'watchlist-quotes' || prefix === 'watchlist-enriched') &&
+        pages[prefix] === undefined
+      ) return pages.watchlist !== false
+      return pages[prefix] !== false
+    }
+
+    // 根据用户页面配置过滤行情刷新; 实时行情关闭时不处理行情事件。
+    const invalidateQuoteQueries = () => {
+      if (!enabledRef.current) return
+      invalidatePrefixes(SSE_INVALIDATE_PREFIXES.filter(isPrefixEnabled))
     }
 
     const connect = () => {
@@ -214,7 +208,7 @@ export function useQuoteStream(
         toastFired = false
         _setStatus('connected')
         // Reconnect may have missed a notification; read snapshots without creating work.
-        invalidatePrefixes(SSE_INVALIDATE_PREFIXES.filter(p => pagesRef.current?.[p] !== false))
+        invalidateQuoteQueries()
         refreshStrategies()
         void qc.invalidateQueries({ queryKey: QK.dataVersions })
         // 断线期间同样会漏掉非行情推送 (告警/决策/竞价确认), 一并补拉。
@@ -335,7 +329,7 @@ export function useQuoteStream(
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') return
       void qc.invalidateQueries({ queryKey: QK.dataVersions })
-      invalidatePrefixes(SSE_INVALIDATE_PREFIXES.filter(p => pagesRef.current?.[p] !== false))
+      invalidateQuoteQueries()
       refreshStrategies()
     }
     document.addEventListener('visibilitychange', onVisibility)

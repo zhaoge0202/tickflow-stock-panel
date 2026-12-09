@@ -17,7 +17,6 @@ import pytest
 
 from app.services import quote_service as qs
 
-
 # 固定时区, 不调用被 patch 的 cn_now (会递归)
 _BJ_TZ = dt.timezone(dt.timedelta(hours=8))
 
